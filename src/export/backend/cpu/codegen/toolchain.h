@@ -10,7 +10,7 @@
 
 namespace backend {
 
-// Translate `module` (the LLVM dialect, from cpu/lowering/pipeline.h) to LLVM
+// Translate `module` (the LLVM dialect, from cpu/mlir/pipeline.h) to LLVM
 // IR, run opt and llc for `target`, and link it with the runtime support the
 // generated code may call into `<dir>/model.so`. `llvmBin` holds opt, llc,
 // clang and ld.lld (LLVM 22).

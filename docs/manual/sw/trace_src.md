@@ -174,7 +174,7 @@ middle_end(torch.mlir, ir/model.mlir, devices)
        │    ├─ torch-function-to-torch-backend-pipeline
        │    └─ torch-backend-to-linalg-on-tensors-backend-pipeline
        ├─ pynqo-assign-devices    pynqo.device on each op a device claims   middle-end/linalg/transforms/
-       │                          (the NPU: npu::isClaimable, backend/delegates/npu/lib/Match.cpp)
+       │                          (the NPU: npu::isClaimable, backend/delegates/npu/allow_op.h)
        ├─ pynqo-partition-devices each claimed op -> @npu_<id> in the device module,
        │                          a call to a bodiless @__delegate_<id> in its place
        ├─ device modules          -> ir/delegates/npu.mlir, removed from the graph
@@ -197,26 +197,28 @@ pynqo-backend model.mlir --out <dir> --devices cpu,npu --cpus arm-cortex-a9,nati
   │    [cpu]: no delegates;  [cpu, npu]: createNpuDelegate()
   ├─ the delegate table from the @__delegate_<id> declarations: ids 0..n-1,
   │    device, input and output bytes (the subgraph's argument and result)
-  ├─ npu delegate compile(ir/delegates/npu.mlir)     backend/delegates/npu/lower.cpp
+  ├─ npu delegate compile(ir/delegates/npu.mlir)     backend/delegates/npu/compile.cpp
   │    per @npu_<id> in id order:
   │    ├─ subgraph: the claimed linalg.matmul's M, K, N, constant weight and
   │    │    tk = min(K, MAX_K) (libnpu_rt sums the K chunks: M x N result)
-  │    ├─ Pack:   its weight as B tiles, into the arena (weights.bin)
+  │    ├─ Pack:   its weight as B tiles, into the arena    delegates/npu/spec/pack.cpp
   │    └─ Encode: its ISA program, relocated against that weight block
+  │                                                      delegates/npu/package/programs.cpp
   │    -> programs.bin, programs.txt, programs.json
-  ├─ lowerDelegateCalls(module)                      backend/cpu/delegate_abi/delegate_calls.cpp
-  │    each call to @__delegate_<id> -> func.call @__delegate__(%id, %in, %out)
-  │    (byte buffers in and out)
-  ├─ externalizeWeights(module, arena)               backend/package.cpp
-  │    every remaining large constant moves into the arena and is read back as
-  │    memref.view %ws[offset]; ws becomes each entry point's first argument
+  ├─ cpu::compile(module, arena)                     backend/cpu/compile.cpp
+  │    ├─ lowerDelegateCalls(module)                 backend/cpu/delegate_abi/delegate_calls.cpp
+  │    │    each call to @__delegate_<id> -> func.call @__delegate__(%id, %in, %out)
+  │    │    (byte buffers in and out)
+  │    ├─ externalizeWeights(module, arena)          backend/package.cpp
+  │    │    every remaining large constant moves into the arena and is read back as
+  │    │    memref.view %ws[offset]; ws becomes each entry point's first argument
+  │    └─ for each CPU in --cpus, on a clone of the module:
+  │         ├─ lowerToLlvm(clone, target)            backend/cpu/mlir/pipeline.cpp
+  │         │    interchange -> bufferize -> loops -> LLVM dialect
+  │         └─ codegen(clone, target)                backend/cpu/codegen/toolchain.cpp
+  │              LLVM IR -> opt -> llc -> ld.lld
+  │         -> <model>/model.so   (__delegate__ stays undefined for the runtime)
   ├─ arena.write(weights.bin)
-  ├─ for each CPU in --cpus, on a clone of the module:
-  │    ├─ lowerToLlvm(clone, target)                 backend/cpu/lowering/pipeline.cpp
-  │    │    interchange -> bufferize -> loops -> LLVM dialect
-  │    └─ codegen(clone, target)                     backend/cpu/codegen/toolchain.cpp
-  │         LLVM IR -> opt -> llc -> ld.lld
-  │    -> <model>/model.so   (__delegate__ stays undefined for the runtime)
   └─ compile.json: entry points, abi, delegate table, weights, libraries, npu_limits
 ```
 

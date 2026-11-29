@@ -5,15 +5,15 @@
 //
 //   pynqo.device = "<device>"
 //
-// The CPU runs everything left. A matcher is a device's claim rule from its
-// vendor folder: a pattern match, with no rewrite and no code generation.
+// The CPU runs everything left. A matcher is a device's claim rule, its
+// delegate's allow_op.h: a pattern match, with no rewrite and no code generation.
 //
 //===----------------------------------------------------------------------===//
 
 #include "linalg/transforms/Passes.h"
 
-#include "Npu/NpuMatch.h"
-#include "RvNpu/RvNpuMatch.h"
+#include "delegates/npu/allow_op.h"
+#include "delegates/risc_v_npu/allow_op.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"

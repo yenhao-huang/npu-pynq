@@ -43,15 +43,12 @@ FetchContent_Declare(torch_mlir
   PATCH_COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/patch_torch_mlir.cmake)
 FetchContent_MakeAvailable(torch_mlir)
 
-# Each device's claim rule (NpuMatch, RvNpuMatch) for device assignment. Only
-# the match libraries are linked: the lowering and encoders (NpuCodegen,
-# RvNpuCodegen) belong to pynqo-backend, and they link the
-# monolithic MLIR library, which must not meet the static MLIR libraries
-# linked here.
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../backend/delegates/npu
-                 ${CMAKE_CURRENT_BINARY_DIR}/delegates/npu EXCLUDE_FROM_ALL)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../backend/delegates/risc_v_npu
-                 ${CMAKE_CURRENT_BINARY_DIR}/delegates/risc_v_npu EXCLUDE_FROM_ALL)
+# Each device's claim rule for device assignment is a header-only
+# backend/delegates/<device>/allow_op.h (upstream MLIR headers only),
+# included as "delegates/<device>/allow_op.h" through ../backend. Nothing else
+# of a delegate is included or linked: the lowering and encoders (NpuCodegen,
+# RvNpuCodegen) belong to pynqo-backend, and they link the monolithic MLIR
+# library, which must not meet the static MLIR libraries linked here.
 
 add_llvm_executable(pynqo-middle-end
   pynqo_middle_end.cpp
@@ -66,14 +63,13 @@ add_llvm_executable(pynqo-middle-end
 llvm_update_compile_flags(pynqo-middle-end)
 target_include_directories(pynqo-middle-end PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../backend
   ${LLVM_INCLUDE_DIRS}
   ${MLIR_INCLUDE_DIRS}
   ${torch_mlir_SOURCE_DIR}/include
   ${torch_mlir_BINARY_DIR}/include)
 target_link_libraries(pynqo-middle-end PRIVATE
   MLIRLinalgTransforms
-  NpuMatch
-  RvNpuMatch
   MLIRParser
   MLIRPass
   MLIRTransforms

@@ -25,9 +25,8 @@ The device follows the delegate framework of plan
 [2026-1113-001](../../../docs/plans/2026-1113-001-delegate-framework.md),
 exactly as `npu` does:
 
-1. **Middle end: the matcher.** `backend/delegates/risc_v_npu/include/RvNpu/RvNpuMatch.h`
-   and `lib/Match.cpp` (the `RvNpuMatch` library, upstream dialects only, no
-   link libraries) define `rvnpu::isClaimable`, a copy of `npu::isClaimable`:
+1. **Middle end: the matcher.** `backend/delegates/risc_v_npu/allow_op.h`
+   (header-only, upstream dialects only) defines `rvnpu::isClaimable`, a copy of `npu::isClaimable`:
    an INT8 x INT8 -> INT32 `linalg.matmul` with static 2-D operands, a
    constant right operand (the weight) and an accumulator that is
    `linalg.fill` of 0 on `tensor.empty`. `pynqo-middle-end --devices
@@ -73,9 +72,10 @@ run RISC-V. A risc_v_npu package runs only on the board with the CVA6 overlay.
 | `driver/overlay/` | manifest (`build.py`) and verification (`verify.py`) of the CVA6 overlay |
 
 The compile-time side, `backend/delegates/risc_v_npu/` in the export tree, holds
-`RvNpuMatch` (the claim rule the middle end links), `RvNpuCodegen` (`Pack`,
-`LowerToRiscv`, `Programs`), `runtime/crt0.S` / `runtime/link.ld`, and
-`gen_mmio_header.py`, which writes `include/RvNpu/RvNpuMmio.h` from this
+`allow_op.h` (the claim rule the middle end includes), `compile.cpp` (the
+delegate), `RvNpuCodegen` (`spec/` Pack, `mlir/` LowerToRiscv, `package/`
+Programs), `codegen/crt0.S` / `codegen/link.ld`, and
+`spec/gen_mmio_header.py`, which writes `spec/mmio.h` from this
 folder's `spec/abi.py` and the parameter block of `spec/layout.py` (`--check`
 compares).
 
@@ -206,7 +206,7 @@ Before every segment run librv_npu_rt writes 16 little-endian int32 words at
 `DATA_BASE + 0`, word `i` at byte `4 * i`, then starts the kernel.
 `spec/layout.py` is the single source of truth (`PARAM_BYTES`, `PARAM_<NAME>`
 word indices, `param_block(plan, layout, ni_lo, ni_hi)`); `gen_mmio_header.py`
-emits them into `RvNpuMmio.h` as `RVNPU_PARAM_BYTES` and `RVNPU_PARAM_<NAME>`
+emits them into `mmio.h` as `RVNPU_PARAM_BYTES` and `RVNPU_PARAM_<NAME>`
 (byte offsets), and `rv_npu_rt.h` mirrors them (`kParamBytes`, `ParamWord`)
 because the board builds the driver from `driver/` and `spec/` only.
 `test_risc_v_npu_abi` keeps all three in step.
@@ -259,8 +259,8 @@ Contract with the compile-time side (`backend/delegates/risc_v_npu/`: LowerToRis
 ## Building and checking
 
 After changing `spec/abi.py` or the parameter block in `spec/layout.py`,
-regenerate `RvNpuMmio.h` with the export tree's
-`backend/delegates/risc_v_npu/gen_mmio_header.py` (`--check` only compares);
+regenerate `mmio.h` with the export tree's
+`backend/delegates/risc_v_npu/spec/gen_mmio_header.py` (`--check` only compares);
 `test_risc_v_npu_abi` fails until the header matches.
 
 ```bash
@@ -271,7 +271,7 @@ python -m unittest src.test.tests.test_risc_v_npu_abi
 `test_risc_v_npu_abi` checks `spec/abi.py` against `cva6_npu_mmio.sv`,
 `cva6_config.sv` and `csr.sv`, the header against its generator, the driver's
 constants against the spec, the layout copy against npu_pynq, and the overlay
-manifest, and the parameter block in `spec/layout.py`, `RvNpuMmio.h` and
+manifest, and the parameter block in `spec/layout.py`, `mmio.h` and
 `rv_npu_rt.h` against each other. On Linux with g++ it also builds
 librv_npu_rt and runs it against a fake CSR window (format 1 and inconsistent
 tables refused, kernel placement, the parameter block, CSR writes, B staging,

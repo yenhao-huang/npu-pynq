@@ -331,7 +331,7 @@ class DevicePartitionTest(unittest.TestCase):
         self.assertEqual(modules, {})
 
     def test_risc_v_npu_takes_the_same_contractions(self):
-        # Its claim rule (RvNpuMatch) is a copy of the NPU's: the same cuts,
+        # Its claim rule (risc_v_npu/allow_op.h) is a copy of the NPU's: the same cuts,
         # under its own device name.
         _, text, modules = run_with_delegates(mlp(), 'linalg', ('cpu', 'risc_v_npu'), MLP_INPUT)
         self.assertIn('module attributes {pynqo.devices = ["cpu", "risc_v_npu"]', text)

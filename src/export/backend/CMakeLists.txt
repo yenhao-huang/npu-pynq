@@ -1,6 +1,7 @@
 # pynqo-backend: the back end, built out of tree against an installed LLVM 22
-# with MLIR. It links each device's codegen library (delegates/npu,
-# delegates/risc_v_npu); src/export/pipeline.py builds it when
+# with MLIR. pynqo_backend.cpp is the driver; cpu/compile.cpp and each
+# delegate's compile.cpp are compiled in, and it links each device's codegen
+# library (delegates/npu, delegates/risc_v_npu); src/export/pipeline.py builds it when
 # stale. The risc_v_npu delegate compiles RV32IMC in process and needs LLVM's
 # RISCV target; without it the back end still builds, and
 # --devices cpu,risc_v_npu reports the missing target.
@@ -33,15 +34,16 @@ add_executable(pynqo-backend
   pynqo_backend.cpp
   device_register.cpp
   package.cpp
+  cpu/compile.cpp
   cpu/delegate_abi/delegate_calls.cpp
-  cpu/lowering/interchange.cpp
-  cpu/lowering/pipeline.cpp
+  cpu/mlir/interchange.cpp
+  cpu/mlir/pipeline.cpp
   cpu/codegen/vectorize_hints.cpp
   cpu/codegen/toolchain.cpp
   cpu/profiling/kernel_probes.cpp
-  delegates/npu/lower.cpp
-  delegates/risc_v_npu/lower.cpp
-  delegates/risc_v_npu/rv_codegen.cpp)
+  delegates/npu/compile.cpp
+  delegates/risc_v_npu/compile.cpp
+  delegates/risc_v_npu/codegen/rv_codegen.cpp)
 llvm_update_compile_flags(pynqo-backend)
 target_include_directories(pynqo-backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(pynqo-backend PRIVATE NpuCodegen RvNpuCodegen MLIR LLVM)

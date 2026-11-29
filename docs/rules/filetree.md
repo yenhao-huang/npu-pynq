@@ -99,25 +99,28 @@ npu_repo_in_pynq/
 |   |   |                        graph) + delegates/<device>.mlir; builds torch-mlir; torch/transforms/:
 |   |   |                        one file per rewrite on the torch dialect; linalg/transforms/: device
 |   |   |                        assignment, and partitioning into delegate calls and device modules
-|   |   `-- backend/             C++ pynqo-backend: package (weights.bin), device_register
-|   |       |-- cpu/             the CPU code, grouped by stage:
-|   |       |                    delegate_abi/: delegate calls to the __delegate__ ABI, on tensors,
-|   |       |                    once; lowering/ (MLIR, per target): unit-stride interchange, then
-|   |       |                    bufferize, loops, LLVM dialect; codegen/ (LLVM, per target): LLVM IR,
-|   |       |                    vectorize hints, opt, llc, link model.so; profiling/: the
-|   |       |                    --profile-kernels probes
+|   |   `-- backend/             C++ pynqo-backend: pynqo_backend.cpp (the driver: device list,
+|   |       |                    delegate table and its checks, weights.bin, compile.json), package
+|   |       |                    (the weights.bin arena), device_register
+|   |       |-- cpu/             the CPU code: compile.cpp (cpu::compile, run after the delegates),
+|   |       |                    then one folder per stage: delegate_abi/: delegate calls to the
+|   |       |                    __delegate__ ABI, on tensors, once; mlir/ (per target): unit-stride
+|   |       |                    interchange, then bufferize, loops, LLVM dialect; codegen/ (LLVM,
+|   |       |                    per target): LLVM IR, vectorize hints, opt, llc, link model.so;
+|   |       |                    profiling/: the --profile-kernels probes
 |   |       `-- delegates/       one folder per device: all of its compile-time code, never shipped
-|   |           |                to the board; lower.cpp is the delegate's entry point
-|   |           |-- npu/         C++ (LLVM 22): NpuMatch (the claim rule, npu::isClaimable), linked by
-|   |           |                both export tools; NpuCodegen (Pack, Encode, programs.*), by
-|   |           |                pynqo-backend only
-|   |           `-- risc_v_npu/  C++ (LLVM 22): RvNpuMatch (the claim rule, rvnpu::isClaimable, a copy
-|   |               |            of NpuMatch), linked by both export tools; RvNpuCodegen (Pack,
-|   |               |            LowerToRiscv, Programs (rv_programs.*)), by pynqo-backend only;
-|   |               |            rv_codegen (RV32IMC binary);
-|   |               |            gen_mmio_header.py writes include/RvNpu/RvNpuMmio.h from
-|   |               |            vendors/risc_v_npu/spec/
-|   |               `-- runtime/ crt0.S and link.ld, linked into the generated RISC-V GEMM kernel
+|   |           |                to the board, in the same shape: allow_op.h (the claim rule,
+|   |           |                header-only, upstream MLIR only; the middle end includes it),
+|   |           |                compile.cpp (the Delegate, its entry point), spec/ (a C++ port of
+|   |           |                the vendor's spec/), mlir/, codegen/, package/ (its package files)
+|   |           |-- npu/         C++ (LLVM 22): spec/ (layout, ISA words, Pack: B tiles), package/
+|   |           |                (Encode, programs.*); NpuCodegen, linked by pynqo-backend only
+|   |           `-- risc_v_npu/  C++ (LLVM 22), a copy of npu/'s claim rule and layout: spec/
+|   |                            (layout, Pack, mmio.h, which gen_mmio_header.py writes from
+|   |                            vendors/risc_v_npu/spec/), mlir/ (LowerToRiscv), codegen/
+|   |                            (rv_codegen: RV32IMC binary; crt0.S and link.ld, linked into the
+|   |                            generated kernel), package/ (planProgram, rv_programs.*);
+|   |                            RvNpuCodegen, linked by pynqo-backend only
 |   |-- deploy/                  deploy.sh (send to the board, or ARCHIVE= a release archive),
 |   |                            resnet18_assets.py and its pins
 |   |-- deprecate/               retired code, kept for reference; nothing active imports it
@@ -275,36 +278,52 @@ remaining weights into `weights.bin`, and compiles the CPU graph for the
 Cortex-A9 and the host, one per-target pipeline from bufferization down. A
 delegate contributes no CPU code.
 
+`src/export/backend/` has one compile target per folder, each in the same
+shape: a `compile.cpp` that wires its stages, and one folder per stage
+(`mlir/`, `codegen/`, ...). `cpu/compile.cpp` (`cpu::compile`) is not a
+`Delegate`: the CPU graph calls the delegates, runs after them (they take
+the constants they read first, in their own layouts) and produces one
+library per `--cpus` entry. `pynqo_backend.cpp` is the driver and keeps only
+what belongs to the whole package: the device list, the delegate table and
+its checks against the device modules, `weights.bin` and `compile.json`.
+
 `src/export/backend/delegates/<device>/` holds all of one device's
-compile-time code: the delegate's entry point (`lower.cpp`), the claim rule,
-tiling and memory layout, weight packing, the lowering and the program
-encoding. It defines no MLIR dialect: the delegate reads each claimed
-`linalg.matmul` directly. The middle end stays device-agnostic: it links only the claim rule,
-and tiling and layout stay with the delegate. It is C++ against LLVM 22,
-never shipped to the board, and may read its vendor's `spec/` but never its
-`driver/`. `backend/delegates/npu/` holds two libraries. `NpuMatch` is the claim rule
-(`npu::isClaimable`: INT8 contractions on constant weights), built from
-upstream MLIR headers only and linked by both export tools. `NpuCodegen`,
-linked by `pynqo-backend` only, packs a claimed contraction's weights as B
+compile-time code: the claim rule (`allow_op.h`), the delegate's entry point
+(`compile.cpp`), the hardware facts it ports from its vendor (`spec/`:
+tiling and memory layout, weight packing, ISA words or the MMIO map), the
+lowering (`mlir/`, `codegen/`) and the files it writes into the package
+(`package/`). It defines no MLIR dialect: the delegate reads each claimed
+`linalg.matmul` directly. The middle end stays device-agnostic: it includes
+only the claim rule, and tiling and layout stay with the delegate. It is C++
+against LLVM 22, never shipped to the board, and may read its vendor's
+`spec/` but never its `driver/`. `allow_op.h` is header-only and includes
+upstream MLIR headers only, so each tool compiles it against its own MLIR.
+Includes inside a delegate are relative to the including file, because both
+delegates have the same names (`spec/layout.h`, ...). In
+`backend/delegates/npu/`, `allow_op.h` holds `npu::isClaimable` (INT8
+contractions on constant weights), and `NpuCodegen` (`spec/`, `package/`,
+linked by `pynqo-backend` only) packs a claimed contraction's weights as B
 tiles and encodes its ISA program; its C++ encoder is a port of
 `src/vendors/npu_pynq/spec/isa.py` and `layout.py`.
-`backend/delegates/risc_v_npu/` mirrors it with `RvNpuMatch` and `RvNpuCodegen`
-(`LowerToRiscv` and the RISC-V programs, with `runtime/crt0.S` and
-`runtime/link.ld` for the generated kernel); its `gen_mmio_header.py` writes
-`include/RvNpu/RvNpuMmio.h` from `src/vendors/risc_v_npu/spec/abi.py` and
-`layout.py`.
+`backend/delegates/risc_v_npu/` mirrors it with its own copy of the claim
+rule and `RvNpuCodegen` (`mlir/` LowerToRiscv, `codegen/` with `crt0.S` and
+`link.ld` for the generated kernel, `package/` the RISC-V programs); its
+`spec/gen_mmio_header.py` writes `spec/mmio.h` from
+`src/vendors/risc_v_npu/spec/abi.py` and `layout.py`.
 
 A new model is a new config; a new
 device is a matcher in `middle-end/linalg/transforms/AssignDevices.cpp`, a
 delegate folder `backend/delegates/<device>/` with all of its compile-time
-code, whose claim rule the middle end links without the
+code, whose `allow_op.h` the middle end includes without the
 device's lowering or encoder, and a vendor folder for its `spec/` and
 `driver/`. Front-end stages
 do not import each other; only `pipeline.py` passes a model from one to the
 next. `python -m unittest src.test.tests.test_export_layering` enforces that,
 that `src/runtime` and `src/vendors` never import `src/export`, that
-`pynqo-middle-end` links `NpuMatch` and `RvNpuMatch` and neither `NpuCodegen`
-nor `RvNpuCodegen`, and that both tools
+`pynqo-middle-end` includes nothing from a delegate but its `allow_op.h` and
+links neither `NpuCodegen` nor `RvNpuCodegen`, that `allow_op.h` includes
+upstream MLIR only, that each delegate's `spec/` agrees with its vendor's
+limits (and the NPU's opcodes), and that both tools
 spell the delegate attributes alike.
 
 `src/deploy/deploy.sh` sends an export directory to the board: the package with

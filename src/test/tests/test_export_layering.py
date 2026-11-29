@@ -17,9 +17,10 @@ EXPORT = FRONTEND.parent
 # generation) lives in its delegate, src/export/backend/delegates/<device>/;
 # src/vendors/ keeps only spec/ and driver/.
 DEVICES = EXPORT / 'backend' / 'delegates'
-# Each device's claim library, its codegen library, and the folder they live in.
-DEVICE_LIBRARIES = (('NpuMatch', 'NpuCodegen', DEVICES / 'npu', 'Npu'),
-                    ('RvNpuMatch', 'RvNpuCodegen', DEVICES / 'risc_v_npu', 'RvNpu'))
+# Each device's folder, its codegen library, and the vendor module that
+# defines the Limits its spec/layout.h ports.
+DEVICE_LIBRARIES = ((DEVICES / 'npu', 'NpuCodegen', 'src.vendors.npu_pynq.spec.isa'),
+                    (DEVICES / 'risc_v_npu', 'RvNpuCodegen', 'src.vendors.risc_v_npu.spec.layout'))
 ABOVE = ('src.export.pipeline', 'src.export.cli')
 STAGES = ('load', 'quantization', 'export_graph', 'to_mlir')
 
@@ -137,30 +138,56 @@ def link_libraries(cmake: Path, target: str) -> list[str]:
     return found
 
 
-class ExportToolLinkTest(unittest.TestCase):
-    """docs/rules/lib/export_stages.md: the middle end links a device's claim rule
-    (NpuMatch, RvNpuMatch), never its lowering or encoder (NpuCodegen,
-    RvNpuCodegen)."""
+INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.M)
 
-    def test_middle_end_links_the_claim_rule_only(self):
+
+def includes(path: Path) -> list[tuple[str, str]]:
+    """Every (delimiter, name) ``#include`` in ``path``."""
+    return INCLUDE.findall(path.read_text(encoding='utf-8'))
+
+
+class ExportToolLinkTest(unittest.TestCase):
+    """docs/rules/lib/export_stages.md: the middle end takes a device's claim rule
+    (the header-only delegates/<device>/allow_op.h), never its lowering or
+    encoder (NpuCodegen, RvNpuCodegen)."""
+
+    def test_middle_end_links_no_device_library(self):
         libraries = link_libraries(EXPORT / 'middle-end' / 'CMakeLists.txt', 'pynqo-middle-end')
-        for match, codegen, _, _ in DEVICE_LIBRARIES:
-            with self.subTest(library=match):
-                self.assertIn(match, libraries)
+        for _, codegen, _ in DEVICE_LIBRARIES:
+            with self.subTest(library=codegen):
                 self.assertNotIn(codegen, libraries)
         self.assertNotIn('MLIR', libraries)
+        cmake = re.sub(r'#.*', '', (EXPORT / 'middle-end' / 'CMakeLists.txt').read_text(encoding='utf-8'))
+        self.assertNotIn('add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../backend', cmake)
 
-    def test_claim_rule_brings_no_mlir_of_its_own(self):
-        # Each consumer supplies MLIR in its own link style; a match library links nothing.
-        for match, codegen, folder, include in DEVICE_LIBRARIES:
-            cmake = folder / 'CMakeLists.txt'
-            with self.subTest(library=match):
-                self.assertEqual(link_libraries(cmake, match), [])
-                self.assertIn(match, link_libraries(cmake, codegen))
-            for path in (folder / 'lib' / 'Match.cpp', folder / 'include' / include / f'{match}.h'):
-                with self.subTest(path=str(path.relative_to(folder.parent))):
-                    self.assertNotRegex(path.read_text(encoding='utf-8'),
-                                        rf'{codegen}|NpuEncoder|RvNpuPasses|RvNpuLayout|\.inc"')
+    def test_middle_end_includes_only_the_claim_rule_from_a_delegate(self):
+        middle = EXPORT / 'middle-end'
+        allowed = {f'delegates/{folder.name}/allow_op.h' for folder, _, _ in DEVICE_LIBRARIES}
+        seen = set()
+        for path in sorted([*middle.rglob('*.cpp'), *middle.rglob('*.h')]):
+            for _, name in includes(path):
+                with self.subTest(path=path.relative_to(middle).as_posix(), include=name):
+                    self.assertNotIn('backend/', name)
+                    self.assertNotIn('../', name)
+                    if name.startswith('delegates/'):
+                        self.assertIn(name, allowed)
+                        seen.add(name)
+        self.assertEqual(seen, allowed)
+
+    def test_claim_rule_includes_upstream_mlir_only(self):
+        # Each tool compiles allow_op.h against its own MLIR (the middle end
+        # links static components, the back end the monolithic library).
+        for folder, _, _ in DEVICE_LIBRARIES:
+            path = folder / 'allow_op.h'
+            for delimiter, name in includes(path):
+                with self.subTest(path=path.relative_to(DEVICES).as_posix(), include=name):
+                    self.assertEqual(delimiter, '"')
+                    self.assertTrue(name.startswith('mlir/'), name)
+
+    def test_codegen_library_is_never_shared(self):
+        for folder, codegen, _ in DEVICE_LIBRARIES:
+            with self.subTest(library=codegen):
+                self.assertEqual(link_libraries(folder / 'CMakeLists.txt', codegen), ['MLIR'])
 
     def test_device_attributes_are_spelled_alike_in_both_tools(self):
         spelled = re.compile(r'"(pynqo\.\w+)"')
@@ -169,10 +196,38 @@ class ExportToolLinkTest(unittest.TestCase):
         backend = set()
         for name in ('pynqo_backend.cpp', 'cpu/delegate_abi/delegate_calls.cpp',
                      'cpu/profiling/kernel_probes.cpp',
-                     'delegates/npu/lower.cpp', 'delegates/risc_v_npu/lower.cpp'):
+                     'delegates/npu/compile.cpp', 'delegates/risc_v_npu/compile.cpp'):
             backend |= set(spelled.findall((EXPORT / 'backend' / name).read_text(encoding='utf-8')))
         self.assertEqual(middle, {'pynqo.devices', 'pynqo.device', 'pynqo.delegate_id', 'pynqo.kernel_id'})
         self.assertEqual(backend, middle)
+
+
+def cpp_limits(layout_h: Path) -> dict[str, int]:
+    """The defaults of ``struct Limits`` in a delegate's spec/layout.h."""
+    body = re.search(r'struct Limits \{([^}]*)\}', layout_h.read_text(encoding='utf-8')).group(1)
+    return {name: int(value) for name, value in re.findall(r'(\w+)\s*=\s*(\d+)', body)}
+
+
+class DelegateSpecTest(unittest.TestCase):
+    """A delegate's spec/ is a hand port of its vendor's spec/*.py: the
+    constants must agree."""
+
+    def test_limits_match_the_vendor_spec(self):
+        import importlib
+        for folder, _, vendor in DEVICE_LIBRARIES:
+            limits = importlib.import_module(vendor).Limits()
+            with self.subTest(device=folder.name):
+                self.assertEqual(cpp_limits(folder / 'spec' / 'layout.h'),
+                                 {'rows': limits.rows, 'columns': limits.columns, 'maxK': limits.max_k})
+
+    def test_npu_opcodes_match_the_vendor_isa(self):
+        from src.vendors.npu_pynq.spec import isa
+        text = (DEVICES / 'npu' / 'spec' / 'isa.cpp').read_text(encoding='utf-8')
+        opcodes = dict(re.findall(r'\b(OP_\w+) = (0x[0-9A-Fa-f]+)', text))
+        self.assertTrue(opcodes)
+        for name, value in opcodes.items():
+            with self.subTest(opcode=name):
+                self.assertEqual(int(value, 16), getattr(isa, name))
 
 
 if __name__ == '__main__':

@@ -34,7 +34,7 @@ namespace {
 // carries a floating-point value from one iteration to the next (a phi of a
 // floating-point type in its header: a float reduction, once the first opt run
 // has promoted the accumulator) gets no hint and stays scalar and in order.
-// interchangeForUnitStride (cpu/lowering/interchange.cpp) has already turned
+// interchangeForUnitStride (cpu/mlir/interchange.cpp) has already turned
 // the hot reductions into loops over an output dimension, which carry nothing.
 //
 // No fast-math flag is set either (`fast` would also be wrong here: its `ninf`
