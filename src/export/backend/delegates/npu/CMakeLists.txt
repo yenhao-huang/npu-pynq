@@ -1,26 +1,20 @@
-# Two static libraries (LLVM 22 / MLIR), added with add_subdirectory() by a
-# tool that has already found MLIR:
+# The npu delegate's codegen library (LLVM 22 / MLIR), added with
+# add_subdirectory() by pynqo-backend once it has found MLIR:
 #
-#   NpuMatch    npu::isClaimable, the NPU's claim rule. Upstream linalg and
-#               arith headers only, and no link libraries: each consumer
-#               supplies MLIR in its own form. pynqo-middle-end links it with
-#               static MLIR components, pynqo-backend (through NpuCodegen)
-#               with the monolithic MLIR library. Never link MLIR here; two
-#               link styles in one binary register everything twice.
-#   NpuCodegen  the npu delegate's Pack and Encode steps (B tiles, ISA
-#               programs, programs.*), plain C++ called on the claimed
-#               linalg.matmul; linked by pynqo-backend only. pynqo-middle-end
-#               adds this folder EXCLUDE_FROM_ALL and never builds it.
-
-add_library(NpuMatch STATIC lib/Match.cpp)
-target_include_directories(NpuMatch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_include_directories(NpuMatch PRIVATE ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
-llvm_update_compile_flags(NpuMatch)
+#   NpuCodegen  spec/ (layout, ISA words, Pack: B tiles) and package/
+#               (programs.*), plain C++ called on the claimed linalg.matmul;
+#               linked by pynqo-backend only. compile.cpp (the Delegate) is
+#               compiled into pynqo-backend itself.
+#
+# The claim rule, allow_op.h, is header-only and upstream MLIR only:
+# pynqo-middle-end includes it and never adds this folder. Includes inside
+# this folder are relative to the including file, so the same names in
+# ../risc_v_npu (spec/layout.h, ...) never collide.
 
 add_library(NpuCodegen STATIC
-  lib/NpuEncoder.cpp
-  lib/Pack.cpp
-  lib/Encode.cpp)
-target_include_directories(NpuCodegen PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  spec/layout.cpp
+  spec/isa.cpp
+  spec/pack.cpp
+  package/programs.cpp)
 llvm_update_compile_flags(NpuCodegen)
-target_link_libraries(NpuCodegen PUBLIC NpuMatch MLIR)
+target_link_libraries(NpuCodegen PUBLIC MLIR)

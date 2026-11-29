@@ -11,7 +11,7 @@
 //         %r = bufferization.to_tensor %out-view
 //
 // This runs on tensors, once, before the per-target pipeline in
-// cpu/lowering/pipeline.cpp bufferizes. The C interface of __delegate__, which
+// cpu/mlir/pipeline.cpp bufferizes. The C interface of __delegate__, which
 // src/runtime/delegate/dispatch.c defines, is
 //
 //   void _mlir_ciface___delegate__(int64_t id, memref_1d_i8 *in, memref_1d_i8 *out)

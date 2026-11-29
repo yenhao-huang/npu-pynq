@@ -1,6 +1,6 @@
 //===- toolchain.cpp - CPU code for one target ----------------------------===//
 //
-// From the LLVM dialect (cpu/lowering/pipeline.cpp) to model.so: LLVM IR, opt
+// From the LLVM dialect (cpu/mlir/pipeline.cpp) to model.so: LLVM IR, opt
 // (kCanonicalPasses, then kVectorizePasses) and llc for the target CPU, and a
 // shared library linked with the MLIR runtime support the generated code may
 // call (memrefCopy, runtime_support.h). Between the two opt runs, every

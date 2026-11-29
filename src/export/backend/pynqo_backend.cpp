@@ -15,21 +15,25 @@
 //        the device modules match (ids 0..n-1, one subgraph each, same types)
 //     -> each delegate compiles its own module (the NPU: programs.*, B tiles;
 //        risc_v_npu: rv_programs.*, B tiles)
-//     -> CPU: delegate calls become func.call @__delegate__(id, in, out)
-//     -> externalize the remaining weights into weights.bin (`ws` argument)
-//     -> CPU codegen, once per CPU model: <dir>/<model>/model.so; with
-//        --profile-kernels every kernel the middle end numbered is timed and
-//        described in <dir>/<model>/kernels.json (cpu/profiling/kernel_probes.cpp)
+//     -> the CPU graph (cpu/compile.cpp): delegate calls become
+//        func.call @__delegate__(id, in, out); the remaining weights move
+//        into the arena (`ws` argument); codegen once per CPU model:
+//        <dir>/<model>/model.so; with --profile-kernels every kernel the
+//        middle end numbered is timed and described in
+//        <dir>/<model>/kernels.json (cpu/profiling/kernel_probes.cpp)
+//     -> <dir>/weights.bin: the arena, delegate layouts and CPU weights
 //     -> <dir>/compile.json: entry points, delegate table, weights, libraries
+//
+// This file is the driver: it wires the targets (each delegate's compile.cpp,
+// cpu/compile.cpp) and owns what belongs to the whole package: the device
+// list, the delegate table and its checks, weights.bin and compile.json.
 //
 // src/export/pipeline.py runs it and adds what the front end knows (argument
 // names, tokenizer, model metadata) to the package manifest.
 //
 //===----------------------------------------------------------------------===//
 
-#include "cpu/codegen/toolchain.h"
-#include "cpu/delegate_abi/delegate_calls.h"
-#include "cpu/lowering/pipeline.h"
+#include "cpu/compile.h"
 #include "device_register.h"
 #include "package.h"
 
@@ -313,44 +317,17 @@ int main(int argc, char **argv) {
     if (e.index < 0)
       return fail("delegate '" + e.device + "' did not compile delegate " + std::to_string(e.id));
 
-  // 5. CPU: every delegate call becomes func.call @__delegate__(id, in, out)
-  // on byte buffers (cpu/delegate_abi/delegate_calls.cpp); the declarations go.
-  if (failed(backend::lowerDelegateCalls(*module)))
-    return fail("lowering the delegate calls failed");
-  // Every remaining large constant moves into the arena and is read back
-  // through a new first argument `ws` (package.cpp).
-  if (failed(backend::externalizeWeights(*module, arena)))
-    return fail("weight externalization failed");
-  // The arena: delegate layouts and dense CPU weights together.
+  // 5. The CPU graph, after the delegates (cpu/compile.cpp): delegate calls
+  // to the __delegate__ ABI, the remaining weights into the arena, then
+  // model.so per --cpus entry.
+  backend::cpu::Options cpuOptions{split(cpus), llvmBin, keepIr, profileKernels};
+  auto libraries = backend::cpu::compile(*module, arena, cpuOptions, out, error);
+  if (failed(libraries))
+    return fail(error);
+
+  // 6. The arena: delegate layouts and dense CPU weights together.
   if (!arena.write(out + "/weights.bin", error))
     return fail(error);
-  // The CPU module after step 5, large constants elided.
-  if (keepIr) {
-    std::error_code ec;
-    llvm::raw_fd_ostream os(out + "/cpu.mlir", ec, llvm::sys::fs::OF_Text);
-    module->print(os, OpPrintingFlags().elideLargeElementsAttrs(16).elideLargeResourceString(64));
-  }
-
-  // 6. CPU code, once per --cpus entry: bufferize and lower to the LLVM
-  // dialect (cpu/lowering/pipeline.cpp), then LLVM IR, opt and llc for the
-  // target, and link model.so (cpu/codegen/toolchain.cpp). __delegate__
-  // stays undefined; the runtime's dispatcher provides it. Only per-target
-  // work belongs here: graph-level passes run once, in pynqo-middle-end.
-  std::vector<std::pair<std::string, std::string>> libraries;
-  for (const std::string &name : split(cpus)) {
-    auto target = backend::cpuTarget(name, error);
-    if (failed(target))
-      return fail(error);
-    // Each target needs its own copy: lowering rewrites the module in place,
-    // and index widths differ per target.
-    // All libraries still share one weights.bin, with the same offsets.
-    OwningOpRef<ModuleOp> copy = module->clone();
-    std::string dir = out + "/" + target->model;
-    if (failed(backend::lowerToLlvm(*copy, *target, dir, profileKernels, error)) ||
-        failed(backend::codegen(*copy, *target, dir, llvmBin, keepIr, error)))
-      return fail(error);
-    libraries.push_back({target->model, target->model + "/model.so"});
-  }
 
   // 7. compile.json: what the runtime needs to call the package. pipeline.py
   // adds argument names and model metadata to it to make manifest.json.
@@ -402,12 +379,12 @@ int main(int argc, char **argv) {
       j.attribute("count", arena.count());
     });
     j.attributeObject("libraries", [&] {
-      for (auto &[model, path] : libraries)
+      for (auto &[model, path] : *libraries)
         j.attribute(model, path);
     });
     if (profileKernels)
       j.attributeObject("kernels", [&] {
-        for (auto &[model, path] : libraries)
+        for (auto &[model, path] : *libraries)
           j.attribute(model, model + "/kernels.json");
       });
     j.attributeObject("npu_limits", [&] {

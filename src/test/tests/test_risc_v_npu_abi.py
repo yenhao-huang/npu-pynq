@@ -2,7 +2,7 @@
 
 spec/abi.py is checked against the RTL that implements it
 (scalar_core/cva6/cva6_npu_mmio.sv, cva6_config.sv, csr/csr.sv), the checked-in
-RvNpuMmio.h against its generator, librv_npu_rt's constants (registers and the
+spec/mmio.h against its generator, librv_npu_rt's constants (registers and the
 kernel's parameter block) against the spec, and the copied layout against
 npu_pynq's. The driver test at the end builds
 librv_npu_rt and runs it against a fake CSR window; it needs Linux and a C++
@@ -29,7 +29,7 @@ from src.vendors.risc_v_npu.spec import abi, layout
 ROOT = Path(__file__).resolve().parents[3]
 # The header generator is compile-time code: it lives with the device under
 # src/export/backend/delegates/ and reads the vendor's spec (export -> vendors).
-GENERATOR = ROOT / 'src/export/backend/delegates/risc_v_npu/gen_mmio_header.py'
+GENERATOR = ROOT / 'src/export/backend/delegates/risc_v_npu/spec/gen_mmio_header.py'
 _spec = importlib.util.spec_from_file_location('_rv_npu_gen_mmio_header', GENERATOR)
 _generator = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_generator)
@@ -167,11 +167,11 @@ class CsrTests(unittest.TestCase):
 class HeaderTests(unittest.TestCase):
     def test_checked_in_header_matches_the_generator(self) -> None:
         self.assertEqual(HEADER.read_text(encoding='utf-8'), render(),
-                         'RvNpuMmio.h is stale: run python src/export/backend/delegates/risc_v_npu/gen_mmio_header.py')
+                         'mmio.h is stale: run python src/export/backend/delegates/risc_v_npu/spec/gen_mmio_header.py')
 
     def test_generator_writes_into_its_device_folder(self) -> None:
         # The header belongs to the compile-time device, not to the vendor.
-        self.assertEqual(HEADER, GENERATOR.parent / 'include' / 'RvNpu' / 'RvNpuMmio.h')
+        self.assertEqual(HEADER, GENERATOR.parent / 'mmio.h')
         self.assertTrue(HEADER.is_file())
         self.assertFalse((ROOT / 'src/vendors/risc_v_npu/spec/gen_mmio_header.py').exists())
 
@@ -220,7 +220,7 @@ class DriverSourceTests(unittest.TestCase):
                              .group(1), 16), abi.DDR_BYTES)
 
     def test_rv_npu_rt_parameter_block_matches_the_layout(self) -> None:
-        # librv_npu_rt cannot include RvNpuMmio.h (the board builds it from
+        # librv_npu_rt cannot include spec/mmio.h (the board builds it from
         # driver/ and spec/ only), so it mirrors the numbers in rv_npu_rt.h.
         source = (DRIVER / 'rv_npu_rt.h').read_text(encoding='utf-8')
         self.assertEqual(int(re.search(r'kParamBytes = (\d+);', source).group(1)), layout.PARAM_BYTES)

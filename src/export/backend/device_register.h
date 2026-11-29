@@ -2,8 +2,8 @@
 #ifndef BACKEND_DEVICE_REGISTER_H
 #define BACKEND_DEVICE_REGISTER_H
 
-#include "delegates/npu/lower.h"
-#include "delegates/risc_v_npu/lower.h"
+#include "delegates/npu/compile.h"
+#include "delegates/risc_v_npu/compile.h"
 
 #include "mlir/Support/LLVM.h"
 
