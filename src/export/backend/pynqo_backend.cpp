@@ -71,7 +71,6 @@ static cl::opt<std::string> llvmBin("llvm-bin", cl::desc("LLVM 22 tools"),
 static cl::opt<int64_t> rows("rows", cl::init(16));
 static cl::opt<int64_t> columns("columns", cl::init(16));
 static cl::opt<int64_t> maxK("max-k", cl::init(256));
-static cl::opt<int64_t> segmentBytes("segment-bytes", cl::init(4 << 20));
 static cl::opt<bool> keepIr("keep-ir", cl::desc("Keep intermediate IR"), cl::init(false));
 static cl::opt<bool> profileKernels("profile-kernels",
                                     cl::desc("Time every CPU kernel (__prof_enter/__prof_exit) and "
@@ -247,8 +246,8 @@ int main(int argc, char **argv) {
   // (device_register.cpp). The rest of the back end sees only the Delegate
   // interface (delegates/delegate.h).
   std::string error;
-  backend::NpuOptions npu{rows, columns, maxK, segmentBytes};
-  backend::RiscvNpuOptions riscvNpu{rows, columns, maxK, segmentBytes, llvmBin, keepIr};
+  backend::NpuOptions npu{rows, columns, maxK};
+  backend::RiscvNpuOptions riscvNpu{rows, columns, maxK, llvmBin, keepIr};
   auto delegates = backend::registerDevices(split(devices), npu, riscvNpu, error);
   if (failed(delegates))
     return fail(error);

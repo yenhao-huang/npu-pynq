@@ -4,6 +4,10 @@ On the board the overlay is loaded with ``pynq.Overlay`` and the buffers the
 NPU reaches are allocated with ``pynq.allocate`` (PYNQ's standard way); they
 are handed to ``npu_rt_load`` through its C interface. Elsewhere libnpu_rt
 runs its ISA simulator on host memory.
+
+There are no segments (issue #219): each call stages the task's whole B in
+the stage buffer, which therefore holds the largest task's B; when a buffer
+cannot be allocated the backend says so (DelegateError) with its size.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from . import DelegateError, build_library
 DRIVER = Path(__file__).resolve().parents[2] / 'vendors' / 'npu_pynq' / 'driver' / 'npu_rt'
 SOURCES = ('load.cpp', 'execute.cpp', 'pynq.cpp', 'sim.cpp', 'profile.cpp')
 # npu_rt.h, NPU_RT_PHASE_FIELDS, in order
-PHASE_FIELDS = ('m', 'n', 'k', 'segments', 'calls', 'call_ns_min', 'call_ns_max',
+PHASE_FIELDS = ('m', 'n', 'k', 'calls', 'call_ns_min', 'call_ns_max',
                 'prepare_activation_ns', 'prepare_weights_ns', 'npu_run_ns', 'reduce_output_ns',
                 'npu_run_cycles', 'polls', 'jobs',
                 'prepare_activation_bytes', 'prepare_weights_bytes', 'reduce_output_bytes')
@@ -82,7 +86,17 @@ class NpuBackend:
             for name, size, cacheable in (('io', sizes[0], False), ('stage', sizes[1], False),
                                           ('code', sizes[2], False)):
                 from pynq import allocate
-                buf = allocate(shape=(max(int(size), 8),), dtype='u1', cacheable=cacheable)
+                try:
+                    buf = allocate(shape=(max(int(size), 8),), dtype='u1', cacheable=cacheable)
+                except Exception as error:   # pynq raises RuntimeError (or MemoryError) on CMA exhaustion
+                    for done in self.buffers:
+                        done.freebuffer()
+                    self.buffers = []
+                    raise DelegateError(
+                        f'npu: could not allocate the {name} buffer of {int(size)} bytes '
+                        f'({int(size) / 2**20:.1f} MiB) from contiguous memory (CMA); the stage '
+                        f'buffer holds the largest task\'s whole B. Free CMA (close other overlays '
+                        f'or buffers) or check CmaFree in /proc/meminfo: {error}') from error
                 self.buffers.append(buf)
                 setattr(platform, name, Buffer(buf.ctypes.data, int(buf.physical_address), int(size)))
         self.platform = platform   # None: the simulator

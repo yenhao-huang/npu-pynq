@@ -23,40 +23,62 @@ from src.vendors.npu_pynq.spec.layout import GemmPlan
 
 from . import DELEGATE_FN, DelegateError
 
-#: Device -> (program table, its header (tag, format) or None when not
-#: checked, index of weight_offset in its ``seg`` lines); b_bytes follows it.
-#:   npu:        seg <word_offset> <length> <weight_offset> <b_bytes> <nrel> <rel>...
-#:   risc_v_npu: seg <ni_lo> <ni_hi> <weight_offset> <b_bytes>   (rv-programs format 2)
-TABLES = {'npu': ('programs.txt', None, 3), 'risc_v_npu': ('rv_programs.txt', ('rv-programs', '2'), 3)}
+#: Device -> (program table, its header (tag, format), the index of the
+#: shape (m) in a ``task`` line, the index of weight_offset (b_bytes follows
+#: it), the task line's fixed word count). Neither device has segments any
+#: more (issue #219): each task line carries the task's whole B.
+#:   npu:        npu-programs 2 (package/programs.cpp of delegates/npu)
+#:               task <id> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
+#:                    <word_offset> <length> <weight_offset> <b_bytes> <nrel> <rel>...
+#:   risc_v_npu: rv-programs 4 (package/programs.cpp of delegates/risc_v_npu):
+#:               the kernels first, one per GEMM shape, then the tasks
+#:               kernel <index> <offset> <bin_bytes> <mem_bytes>
+#:               task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
+#:                    <b_base> <weight_offset> <b_bytes>
+TABLES = {'npu': ('programs.txt', ('npu-programs', '2'), 2, 13, 16),
+          'risc_v_npu': ('rv_programs.txt', ('rv-programs', '4'), 3, 13, 15)}
+RV_KERNEL_WORDS = 5     #: words of a risc_v_npu ``kernel`` line
 
 
-def read_programs(package: Path, device: str) -> list[tuple[GemmPlan, list[tuple[int, int]]]]:
-    """Per program index, its GEMM plan and its segments' (weight_offset, b_bytes)."""
+def read_programs(package: Path, device: str) -> list[tuple[GemmPlan, tuple[int, int]]]:
+    """Per program index, its GEMM plan and where its whole B is: (weight_offset, b_bytes).
+
+    The device's own code (ISA words, RISC-V kernels) is not read; a
+    risc_v_npu task's kernel index is only checked against the kernel lines.
+    """
     if device not in TABLES:
         raise DelegateError(f'the host backend does not know device {device!r}')
-    name, header, field = TABLES[device]
+    name, header, shape, field, fixed = TABLES[device]
     path = Path(package) / name
     try:
         lines = path.read_text().split('\n')
     except OSError as error:
         raise DelegateError(f'cannot read {path}: {error}') from error
-    if header is not None and lines[0].split()[:2] != list(header):
+    if lines[0].split()[:2] != list(header):
         raise DelegateError(f'{name}: expected format {" ".join(header)}, found {lines[0][:40]!r}; '
                             'export the model again')
-    programs = []
+    programs, kernels = [], 0
     for line in lines[1:]:
         words = line.split()
         if not words:
             continue
-        if words[0] == 'task':
-            if int(words[1]) != len(programs):
-                raise DelegateError(f'{name}: tasks out of order')
-            m, n, k, tm, tn, tk = (int(w) for w in words[2:8])
-            programs.append((GemmPlan(m, n, k, tm, tn, tk), []))
-        elif words[0] == 'seg' and programs:
-            programs[-1][1].append((int(words[field]), int(words[field + 1])))
-        else:
+        if device == 'risc_v_npu' and words[0] == 'kernel' and not programs:
+            if len(words) != RV_KERNEL_WORDS or int(words[1]) != kernels:
+                raise DelegateError(f'{name}: bad kernel line {line!r}')
+            kernels += 1
+            continue
+        if words[0] != 'task':
             raise DelegateError(f'{name}: unexpected line {line!r}')
+        # npu's task line ends with <nrel> relocations.
+        expected = fixed + int(words[fixed - 1]) if device == 'npu' and len(words) >= fixed else fixed
+        if len(words) != expected:
+            raise DelegateError(f'{name}: bad task line {line!r}')
+        if int(words[1]) != len(programs):
+            raise DelegateError(f'{name}: tasks out of order')
+        if device == 'risc_v_npu' and not 0 <= int(words[2]) < kernels:
+            raise DelegateError(f'{name}: task {words[1]} names no kernel')
+        m, n, k, tm, tn, tk = (int(w) for w in words[shape:shape + 6])
+        programs.append((GemmPlan(m, n, k, tm, tn, tk), (int(words[field]), int(words[field + 1]))))
     return programs
 
 
@@ -93,10 +115,8 @@ class HostBackend:
         """Program ``index``'s B as an INT32 ``K x N`` matrix, unpacked on first use."""
         b = self.b.get(index)
         if b is None:
-            plan, segments = self.programs[index]
-            # Segments cover consecutive column-tile ranges whose panels are
-            # contiguous, so their blocks join into the program's whole pack_b.
-            packed = np.concatenate([self.weights[o:o + n] for o, n in segments])
+            plan, (offset, size) = self.programs[index]
+            packed = self.weights[offset:offset + size]
             if packed.size != plan.b_bytes:
                 raise DelegateError(f'program {index}: B holds {packed.size} bytes, expected {plan.b_bytes}')
             b = self.b[index] = unpack_b(plan, packed).astype(np.int32)

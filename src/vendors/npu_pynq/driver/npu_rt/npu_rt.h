@@ -2,7 +2,8 @@
  *
  * The runtime's __delegate__ dispatcher calls npu_rt_execute(index, buffers)
  * for every delegate id that belongs to the NPU. The library packs the INT8
- * input into A tiles, runs that program's ISA segments, and unpacks the INT32
+ * input into A tiles, stages the program's whole B, runs its ISA program once
+ * (no segments, issue #219), and unpacks the INT32
  * partial planes (one per K chunk) into the output, summing them: the output
  * is the M x N product. Two backends run programs:
  *
@@ -33,7 +34,7 @@ typedef struct {
 typedef struct {
   volatile uint32_t *mmio;  /* the accelerator's register window */
   npu_rt_buffer io;         /* A tiles and C planes (uncached) */
-  npu_rt_buffer stage;      /* one segment's weights at a time (uncached) */
+  npu_rt_buffer stage;      /* one task's whole B at a time (uncached) */
   npu_rt_buffer code;       /* the relocated ISA programs */
 } npu_rt_platform;
 
@@ -61,17 +62,17 @@ void npu_rt_profile(int enable, int64_t event_capacity);
 int64_t npu_rt_program_count(void);
 
 /* Per program `index`, NPU_RT_PHASE_FIELDS values, in order:
- *   m, n, k, segments, calls, call_ns_min, call_ns_max,
+ *   m, n, k, calls, call_ns_min, call_ns_max,
  *   prepare_activation_ns, prepare_weights_ns, npu_run_ns, reduce_output_ns,
  *   npu_run_cycles, polls, jobs,
  *   prepare_activation_bytes, prepare_weights_bytes, reduce_output_bytes
  * Sums cover the successful calls since profiling was enabled. 0 on success. */
-#define NPU_RT_PHASE_FIELDS 17
+#define NPU_RT_PHASE_FIELDS 16
 int npu_rt_phase_stats(int64_t index, int64_t out[NPU_RT_PHASE_FIELDS]);
 
 /* Timeline events, NPU_RT_EVENT_FIELDS values each: program index, phase
  * (0 prepare_activation, 1 prepare_weights, 2 npu_run, 3 reduce_output),
- * begin_ns, end_ns. prepare_weights and npu_run repeat per segment. Copies up
+ * begin_ns, end_ns, each once per call. Copies up
  * to `max` events into out and returns how many were recorded; *dropped gets
  * the number that did not fit the capacity. */
 #define NPU_RT_EVENT_FIELDS 4
@@ -87,14 +88,11 @@ void npu_rt_close(void);
 
 namespace npu_rt {
 
-struct Segment {
-  int32_t wordOffset, length, bBytes;
-  int64_t weightOffset;
-};
-
 struct Program {
   int32_t m, n, k, tm, tn, tk, aBytes, cBase, cBytes;
-  std::vector<Segment> segments;
+  int32_t wordOffset, length;  /* the ISA program in programs.bin, END included */
+  int64_t weightOffset;        /* the whole B, in weights.bin */
+  int32_t bBytes;              /* ceil(n / tn) * b_panel */
 };
 
 struct PhaseStats {
@@ -133,7 +131,7 @@ extern State rt;
 bool readTable(const std::string &dir, std::vector<Program> &programs,
                uint32_t &words, int32_t limits[3], std::string &error);
 /* pynq.cpp */
-int32_t pynqRun(const Segment &segment);
+int32_t pynqRun(const Program &program);
 /* sim.cpp */
 int32_t simRun(const uint64_t *words, int32_t length, uint32_t dataBase);
 /* profile.cpp */

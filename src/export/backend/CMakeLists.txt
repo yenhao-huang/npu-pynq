@@ -25,6 +25,9 @@ include(HandleLLVMOptions)
 include_directories(${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
 add_definitions(${LLVM_DEFINITIONS})
 
+# The pynqo dialect (dialect/pynqo, ODS) before the delegates that use it.
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/dialect/pynqo
+                 ${CMAKE_CURRENT_BINARY_DIR}/dialect/pynqo)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/delegates/npu
                  ${CMAKE_CURRENT_BINARY_DIR}/delegates/npu)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/delegates/risc_v_npu
@@ -46,7 +49,7 @@ add_executable(pynqo-backend
   delegates/risc_v_npu/codegen/rv_codegen.cpp)
 llvm_update_compile_flags(pynqo-backend)
 target_include_directories(pynqo-backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(pynqo-backend PRIVATE NpuCodegen RvNpuCodegen MLIR LLVM)
+target_link_libraries(pynqo-backend PRIVATE NpuCodegen RvNpuCodegen PynqoDialect MLIR LLVM)
 
 # LLVM's RISCV target is part of the LLVM shared library when it was built
 # (the apt.llvm.org packages build every target).

@@ -30,10 +30,11 @@ def write_package(root: Path, m: int, n: int, k: int, tk: int, seed: int = 0) ->
     relocations = [i for i, w in enumerate(words) if w >> 56 == ADDR_B]
     b_bytes = plan.b_bytes
     (root / 'programs.bin').write_bytes(struct.pack(f'<{len(words)}Q', *words))
+    # Format 2 (issue #219): one task line, the whole B, no seg lines.
     (root / 'programs.txt').write_text(
-        f'npu-programs 1 {limits.rows} {limits.columns} {limits.max_k} {len(words)} 1\n'
-        f'task 0 {m} {n} {k} {plan.tm} {plan.tn} {plan.tk} {plan.a_bytes} {c_base} {plan.c_bytes} 1\n'
-        f'seg 0 {len(words)} 0 {b_bytes} {len(relocations)} {" ".join(map(str, relocations))}\n')
+        f'npu-programs 2 {limits.rows} {limits.columns} {limits.max_k} {len(words)} 1\n'
+        f'task 0 {m} {n} {k} {plan.tm} {plan.tn} {plan.tk} {plan.a_bytes} {c_base} {plan.c_bytes} '
+        f'0 {len(words)} 0 {b_bytes} {len(relocations)} {" ".join(map(str, relocations))}\n')
     (root / 'weights.bin').write_bytes(layout.pack_b(plan, b).tobytes())
     return a, b
 

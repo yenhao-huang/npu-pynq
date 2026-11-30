@@ -1,4 +1,4 @@
-/* The board backend: start one ISA segment and wait for it.
+/* The board backend: start one task's ISA program and wait for it.
  *
  * Registers of the npu_accelerator (ABI 1.1): PROG_ADDR / PROG_LEN /
  * DATA_BASE point the front end at a program and its data, ISA_CONTROL
@@ -25,7 +25,7 @@ inline void barrier() {
 
 } // namespace
 
-int32_t npu_rt::pynqRun(const Segment &g) {
+int32_t npu_rt::pynqRun(const Program &g) {
   volatile uint32_t *r = rt.mmio;
   barrier();
   r[REG_PROG_ADDR / 4] = rt.code.phys + 8u * static_cast<uint32_t>(g.wordOffset);

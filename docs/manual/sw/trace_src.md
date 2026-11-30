@@ -34,7 +34,7 @@ dist/smollm/package/
 ├─ compile.json         what pynqo-backend wrote; manifest.json is built on top of it
 ├─ weights.bin          every weight, 64-byte aligned; NPU weights in B-tile layout
 ├─ programs.bin         NPU ISA programs, 64-bit words
-├─ programs.json        one entry per NPU delegate: program, segments, relocations
+├─ programs.json        one entry per NPU delegate: its program over the whole B, relocations
 ├─ programs.txt         the same programs, readable
 ├─ tokenizer.json       copied from the checkpoint by the framework adapter
 ├─ arm-cortex-a9/

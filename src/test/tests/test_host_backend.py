@@ -21,32 +21,53 @@ from src.vendors.npu_pynq.spec.layout import GemmPlan, pack_b
 SHAPES = [(3, 40, 300, 16, 16, 256), (1, 16, 16, 1, 16, 256), (16, 33, 600, 16, 16, 256)]
 
 
-def write_package(root: Path, device: str, shapes, segments_per_program: int = 1) -> list[np.ndarray]:
-    """Program table and weights.bin for ``shapes``; returns each program's B."""
+#: The table each device's back end writes, without its counts; neither has
+#: segments (issue #219).
+TABLES = {'npu': ('programs.txt', 'npu-programs 2 16 16 256 0'),
+          'risc_v_npu': ('rv_programs.txt', 'rv-programs 4 16 16 256')}
+
+
+def write_package(root: Path, device: str, shapes) -> list[np.ndarray]:
+    """Program table and weights.bin for ``shapes``; returns each program's B.
+
+    Each task line carries the task's whole B; the fields the host backend
+    does not read (data block, ISA words, kernel images) are zero. risc_v_npu
+    (rv-programs 4) gets one kernel line per distinct shape.
+    """
     rng = np.random.default_rng(0)
-    blobs, lines, bs, offset = [], [], [], 0
+    blobs, lines, bs, offset, kernels = [], [], [], 0, {}
     for index, shape in enumerate(shapes):
         plan = GemmPlan(*shape)
         b = rng.integers(-128, 128, (plan.k, plan.n), dtype=np.int8)
         packed = pack_b(plan, b)
         bs.append(b)
         blobs.append(packed)
-        lines.append(f'task {index} {" ".join(str(v) for v in shape)} 0 0 0 {segments_per_program}')
-        # Split the column tiles into consecutive segments, as the back ends do.
-        cuts = np.linspace(0, plan.nt, segments_per_program + 1).astype(int)
-        for lo, hi in zip(cuts[:-1], cuts[1:]):
-            start, size = lo * plan.b_panel, (hi - lo) * plan.b_panel
-            if device == 'npu':
-                lines.append(f'seg 0 0 {offset + start} {size} 0')
-            else:
-                lines.append(f'seg {lo} {hi} {offset + start} {size}')
+        shape_words = ' '.join(str(v) for v in shape)
+        if device == 'npu':
+            # task <id> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
+            #      <word_offset> <length> <weight_offset> <b_bytes> <nrel> <rel>...
+            lines.append(f'task {index} {shape_words} 0 0 0 0 0 {offset} {packed.size} 1 0')
+        else:
+            # task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
+            #      <b_base> <weight_offset> <b_bytes>
+            kernel = kernels.setdefault(shape, len(kernels))
+            lines.append(f'task {index} {kernel} {shape_words} 0 0 0 0 {offset} {packed.size}')
         offset += packed.size
-    # rv_programs.txt is format 2 (one kernel; bin_bytes and mem_bytes are not read here).
-    header = 'npu-programs 1 16 16 256 0' if device == 'npu' else 'rv-programs 2 16 16 256 8 64'
-    table = 'programs.txt' if device == 'npu' else 'rv_programs.txt'
-    (root / table).write_text('\n'.join([f'{header} {len(shapes)}', *lines]) + '\n')
+    table, header = TABLES[device]
+    if device == 'npu':
+        head = [f'{header} {len(shapes)}']
+    else:
+        # kernel <index> <offset> <bin_bytes> <mem_bytes>
+        head = [f'{header} {len(kernels)} {len(shapes)}',
+                *(f'kernel {i} {64 * i} 64 128' for i in range(len(kernels)))]
+    (root / table).write_text('\n'.join([*head, *lines]) + '\n')
     (root / 'weights.bin').write_bytes(np.concatenate(blobs).tobytes())
     return bs
+
+
+def first_task(text: str) -> int:
+    """The index of the first task line in a program table."""
+    return next(i for i, line in enumerate(text.split('\n')) if line.startswith('task '))
 
 
 def call(backend: HostBackend, index: int, a: np.ndarray, n: int) -> tuple[int, np.ndarray]:
@@ -58,10 +79,10 @@ def call(backend: HostBackend, index: int, a: np.ndarray, n: int) -> tuple[int, 
 
 
 class HostBackendTests(unittest.TestCase):
-    def check(self, device: str, segments: int) -> None:
+    def check(self, device: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bs = write_package(root, device, SHAPES, segments)
+            bs = write_package(root, device, SHAPES)
             backend = HostBackend(root, device)
             rng = np.random.default_rng(1)
             for index, (shape, b) in enumerate(zip(SHAPES, bs)):
@@ -77,14 +98,60 @@ class HostBackendTests(unittest.TestCase):
             backend.close()
 
     def test_npu_package(self):
-        self.check('npu', 1)
+        self.check('npu')
 
     def test_risc_v_npu_package(self):
-        self.check('risc_v_npu', 1)
+        self.check('risc_v_npu')
 
-    def test_segments_join_into_one_b(self):
-        self.check('risc_v_npu', 2)
-        self.check('npu', 2)
+    def test_old_formats_are_refused(self):
+        # npu-programs 1 and rv-programs 2 split B into seg lines; rv-programs 3
+        # had one kernel and a parameter block (issue #219 removed them all).
+        for device, old in (('npu', 'npu-programs 1'), ('risc_v_npu', 'rv-programs 2'),
+                            ('risc_v_npu', 'rv-programs 3')):
+            with self.subTest(device=device, old=old), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_package(root, device, SHAPES[:1])
+                table_name, header = TABLES[device]
+                table = root / table_name
+                table.write_text(table.read_text().replace(' '.join(header.split()[:2]), old))
+                with self.assertRaisesRegex(DelegateError, f'expected format {" ".join(header.split()[:2])}'):
+                    read_programs(root, device)
+
+    def test_seg_lines_and_short_task_lines_are_refused(self):
+        for device in ('npu', 'risc_v_npu'):
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_package(root, device, SHAPES[:1])
+                table = root / TABLES[device][0]
+                text = table.read_text()
+                table.write_text(text + 'seg 0 3 0 4096\n')
+                with self.assertRaisesRegex(DelegateError, 'unexpected line'):
+                    read_programs(root, device)
+                lines = text.split('\n')
+                task = first_task(text)
+                lines[task] = ' '.join(lines[task].split()[:-1])   # one word short
+                table.write_text('\n'.join(lines))
+                with self.assertRaisesRegex(DelegateError, 'bad task line'):
+                    read_programs(root, device)
+
+    def test_risc_v_npu_kernels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Two tasks of one shape share a kernel.
+            write_package(root, 'risc_v_npu', [SHAPES[0], SHAPES[1], SHAPES[0]])
+            table = root / 'rv_programs.txt'
+            text = table.read_text()
+            self.assertTrue(text.startswith('rv-programs 4 16 16 256 2 3\n'))
+            self.assertIn('task 2 0 ', text)
+            self.assertEqual(len(read_programs(root, 'risc_v_npu')), 3)
+            # A task naming a kernel that is not listed.
+            table.write_text(text.replace('task 2 0 ', 'task 2 2 '))
+            with self.assertRaisesRegex(DelegateError, 'names no kernel'):
+                read_programs(root, 'risc_v_npu')
+            # Kernel lines out of order.
+            table.write_text(text.replace('kernel 1 ', 'kernel 5 '))
+            with self.assertRaisesRegex(DelegateError, 'bad kernel line'):
+                read_programs(root, 'risc_v_npu')
 
     def test_unpack_inverts_pack_b(self):
         plan = GemmPlan(5, 37, 513, 16, 16, 256)

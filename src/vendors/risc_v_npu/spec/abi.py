@@ -13,8 +13,8 @@ Two windows, seen by two processors:
   CVA6 uses to issue GEMM jobs to the matrix core and to end itself. It is not
   visible to the ARM CPU. ``src/hw/rtl/npu_accelerator/scalar_core/cva6/
   cva6_npu_mmio.sv`` implements it; ``src/test/tests/test_risc_v_npu_abi.py``
-  checks the two agree, and the compiler generates its C header
-  (``src/export/backend/delegates/risc_v_npu/spec/mmio.h``) from this file.
+  checks the two agree, and the compiler's risc_v_npu delegate generates its
+  C header (``mmio.h``) from this file.
 
 The CSR part is copied from src/vendors/npu_pynq/spec/abi.py (risc_v_npu
 keeps its own copy; plan 2026-1112-003 section 6.2). Keep the two in step.

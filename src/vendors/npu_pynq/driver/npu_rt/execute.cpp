@@ -1,4 +1,4 @@
-/* One delegate call: pack A, run the program's segments, unpack C.
+/* One delegate call: pack A, stage the whole B, run the program once, unpack C.
  *
  * A and C tile layouts are those of src/vendors/npu_pynq/spec/layout.py:
  * A tiles per (row tile, K chunk), 8-byte aligned; C as one plane of INT32
@@ -72,8 +72,8 @@ void reduceOutput(const Program &p, const uint8_t *src, int32_t *c) {
   }
 }
 
-int32_t runSegment(const Segment &g, const uint64_t *words) {
-  return rt.pynq ? pynqRun(g) : simRun(words + g.wordOffset, g.length, rt.io.phys);
+int32_t runProgram(const Program &p, const uint64_t *words) {
+  return rt.pynq ? pynqRun(p) : simRun(words + p.wordOffset, p.length, rt.io.phys);
 }
 
 int fail(int64_t index, int32_t status) {
@@ -93,31 +93,22 @@ int executeProfiled(int64_t index, const Program &p, void **buffers) {
   enum { PREPARE_ACTIVATION, PREPARE_WEIGHTS, NPU_RUN, REDUCE_OUTPUT };
   PhaseStats &s = rt.phases[index];
   const int64_t cycles = rt.cycles, polls = rt.polls, jobs = rt.jobs;
-  int64_t prepareWeights = 0, npuRun = 0, prepareWeightsBytes = 0;
   uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
 
   const int64_t begin = nowNs();
   prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io);
-  int64_t t = nowNs();
-  recordEvent(index, PREPARE_ACTIVATION, begin, t);
-  const int64_t packed = t;
+  const int64_t packed = nowNs();
+  recordEvent(index, PREPARE_ACTIVATION, begin, packed);
   const uint64_t *words = static_cast<const uint64_t *>(rt.code.virt);
-  for (const Segment &g : p.segments) {
-    const int64_t t0 = t;
-    std::memcpy(rt.stage.virt, rt.weights + g.weightOffset, g.bBytes);
-    const int64_t t1 = nowNs();
-    int32_t status = runSegment(g, words);
-    t = nowNs();
-    recordEvent(index, PREPARE_WEIGHTS, t0, t1);
-    recordEvent(index, NPU_RUN, t1, t);
-    prepareWeights += t1 - t0;
-    npuRun += t - t1;
-    prepareWeightsBytes += g.bBytes;
-    if (status)
-      return fail(index, status);
-  }
+  std::memcpy(rt.stage.virt, rt.weights + p.weightOffset, p.bBytes);
+  const int64_t staged = nowNs();
+  int32_t status = runProgram(p, words);
+  const int64_t ran = nowNs();
+  recordEvent(index, PREPARE_WEIGHTS, packed, staged);
+  recordEvent(index, NPU_RUN, staged, ran);
+  if (status)
+    return fail(index, status);
   finish(p);
-  const int64_t ran = t;
   reduceOutput(p, io + p.cBase, static_cast<int32_t *>(buffers[1]));
   const int64_t end = nowNs();
   recordEvent(index, REDUCE_OUTPUT, ran, end);
@@ -127,14 +118,14 @@ int executeProfiled(int64_t index, const Program &p, void **buffers) {
   s.callMax = std::max(s.callMax, call);
   s.calls += 1;
   s.prepareActivation += packed - begin;
-  s.prepareWeights += prepareWeights;
-  s.npuRun += npuRun;
+  s.prepareWeights += staged - packed;
+  s.npuRun += ran - staged;
   s.reduceOutput += end - ran;
   s.npuRunCycles += rt.cycles - cycles;
   s.polls += rt.polls - polls;
   s.jobs += rt.jobs - jobs;
   s.prepareActivationBytes += static_cast<int64_t>(p.m) * p.k;
-  s.prepareWeightsBytes += prepareWeightsBytes;
+  s.prepareWeightsBytes += p.bBytes;
   s.reduceOutputBytes += static_cast<int64_t>(cdiv(p.k, p.tk)) * p.m * p.n * 4;
   return 0;
 }
@@ -152,12 +143,9 @@ extern "C" int npu_rt_execute(int64_t index, void **buffers, int count) {
   uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
   prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io);
   const uint64_t *words = static_cast<const uint64_t *>(rt.code.virt);
-  for (const Segment &g : p.segments) {
-    std::memcpy(rt.stage.virt, rt.weights + g.weightOffset, g.bBytes);
-    int32_t status = runSegment(g, words);
-    if (status)
-      return fail(index, status);
-  }
+  std::memcpy(rt.stage.virt, rt.weights + p.weightOffset, p.bBytes);
+  if (int32_t status = runProgram(p, words))
+    return fail(index, status);
   finish(p);
   reduceOutput(p, io + p.cBase, static_cast<int32_t *>(buffers[1]));
   return 0;

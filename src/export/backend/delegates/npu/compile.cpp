@@ -7,7 +7,8 @@
 //             tk = min(K, MAX_K) are read off that matmul (the NPU runs K in
 //             chunks of tk; libnpu_rt sums them into the M x N result)
 //     Pack    its weight as B tiles, into the arena
-//     Encode  its ISA program, relocated against that block
+//     Encode  its ISA program over the whole B (no segments), ADDR_B
+//             relative to that block
 //   then programs.bin / programs.txt / programs.json
 //
 // The device code (this folder) never includes the back end; this file is
@@ -117,11 +118,11 @@ public:
       npu::GemmPlan plan =
           npu::GemmPlan::make(gemm->m, gemm->n, gemm->k, limits, gemm->tk);
       int64_t index = static_cast<int64_t>(programs.size());
-      programs.push_back(npu::encode(index, plan, offset, options.segmentBytes, words));
+      programs.push_back(npu::encode(index, plan, offset, words));
       ids.push_back(id);
     }
     std::string error;
-    if (!npu::writePrograms(out, limits, options.segmentBytes, words, programs, error)) {
+    if (!npu::writePrograms(out, limits, words, programs, error)) {
       emitError(module.getLoc(), error);
       return failure();
     }

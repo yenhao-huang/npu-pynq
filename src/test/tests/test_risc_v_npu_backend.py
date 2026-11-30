@@ -5,13 +5,13 @@ One INT8 GEMM goes through pynqo-backend twice, as ``[cpu, npu]`` and as
 list (``write_model``: a CPU graph calling a bodiless ``@__delegate_0``, and
 ``delegates/<device>.mlir`` holding the subgraph). The npu ISA program runs on
 the golden model (``src/test/model/isa_sim.py``). The risc_v_npu package holds
-one parameterized RV32IMC kernel (``rv_programs.txt`` format 2); per task and
-segment the test writes the 64-byte parameter block at ``DATA_BASE`` exactly as
-librv_npu_rt does (issue #206) and runs the kernel on the small RV32IMC
-interpreter below, which records the jobs its MMIO stores issue. Both must
-issue the same jobs, in the same order, at the same offsets within the A, B and
-C regions (the risc_v_npu data block starts with the parameter block, so its A,
-C and B sit further in than npu's), and both delegate tables must give the
+one RV32IMC kernel per GEMM shape (``rv_programs.txt`` format 4, issue #219),
+each with its task's shape and offsets built in (no parameter block); the test
+runs each task's kernel once on the small RV32IMC interpreter below, which
+records the jobs its MMIO stores issue and refuses any load from the data
+block. npu (``programs.txt`` format 2) also runs one ISA program per task over
+its whole B. Both must issue the same jobs, in the same order, at the same
+offsets within the A, B and C regions, and both delegate tables must give the
 subgraph's result size.
 
 Skipped where pynqo-backend is not built (``src/export/pipeline.py``'s
@@ -28,7 +28,7 @@ import numpy as np
 
 from src.export import pipeline
 from src.vendors.npu_pynq.spec import isa
-from src.vendors.risc_v_npu.spec.layout import BLOCK_ALIGN, GemmPlan, align
+from src.vendors.risc_v_npu.spec.layout import BLOCK_ALIGN, GemmPlan, align, data_layout
 from src.test.model import isa_sim
 
 REPO = Path(__file__).resolve().parents[3]
@@ -36,23 +36,6 @@ REPO = Path(__file__).resolve().parents[3]
 MMIO_BASE = 0x4000_0000
 SHAPE_MN, SHAPE_K, ADDR_A, ADDR_B, ADDR_C, DOORBELL = 0x00, 0x04, 0x08, 0x0C, 0x10, 0x14
 FENCE, DONE, DATA_BASE = 0x1C, 0x20, 0x24
-
-#: The kernel's parameter block at DATA_BASE (issue #206), written out here
-#: from the contract rather than imported, so the test checks spec/layout.py,
-#: the compiler and the driver against one independent statement of it.
-PARAM_NAMES = ('M', 'N', 'K', 'TM', 'TN', 'TK', 'MT', 'KT', 'NT', 'NI_LO', 'NI_HI',
-               'A_BASE', 'C_BASE', 'B_BASE', 'B_PANEL', 'C_PLANE')
-PARAM_BYTES = 64
-
-
-def param_block(plan: GemmPlan, ni_lo: int, ni_hi: int, c_base: int, b_base: int) -> bytes:
-    """The 16 little-endian int32 words the driver writes before running a segment."""
-    words = {'M': plan.m, 'N': plan.n, 'K': plan.k, 'TM': plan.tm, 'TN': plan.tn, 'TK': plan.tk,
-             'MT': plan.mt, 'KT': plan.kt, 'NT': plan.nt, 'NI_LO': ni_lo, 'NI_HI': ni_hi,
-             'A_BASE': PARAM_BYTES, 'C_BASE': c_base, 'B_BASE': b_base,
-             'B_PANEL': plan.b_panel, 'C_PLANE': plan.c_plane_bytes()}
-    return b''.join(words[name].to_bytes(4, 'little', signed=True) for name in PARAM_NAMES)
-
 
 def backend_tool() -> str:
     build = os.environ.get('PYNQO_BACKEND_BUILD') or pipeline._linux_path(REPO / 'build' / 'pynqo-backend')
@@ -82,9 +65,10 @@ class Rv32:
     """Enough of RV32IMC (machine mode, no interrupts) to run a program.
 
     Memory is the program image at ``base`` (``mem_bytes``: image, .bss and
-    stack) and the read-only parameter block ``params`` at ``data_base``; any
-    other access fails, so the kernel provably reads nothing but its
-    parameters (A, B and C go through the matrix core's DMA). MMIO stores are
+    stack) and, optionally, read-only ``params`` at ``data_base`` (empty for
+    format-4 kernels, which have no parameter block); any other access fails,
+    so the kernel provably reads nothing of the data block beyond them (A, B
+    and C go through the matrix core's DMA). MMIO stores are
     recorded and turned into jobs on DOORBELL; DONE ends the run.
     """
 
@@ -372,94 +356,106 @@ def write_model(d: Path, device: str, m: int, k: int, n: int, seed: int = 0) -> 
     return d / 'model.mlir'
 
 
-def run_backend(model: Path, out: Path, devices: str, segment_bytes: int) -> None:
+def run_backend(model: Path, out: Path, devices: str) -> None:
     pipeline._linux(f"{backend_tool()} '{pipeline._linux_path(model)}' --out '{pipeline._linux_path(out)}' "
-                    f"--devices {devices} --cpus arm-cortex-a9 --segment-bytes {segment_bytes}")
+                    f"--devices {devices} --cpus arm-cortex-a9")
 
 
 Job = tuple[int, int, int, int, int, int]   # (m, n, k, a, b, c); a, b, c are region offsets
 
 
 def npu_jobs(package: Path) -> list[list[Job]]:
-    """Per segment, the jobs of the npu ISA program.
+    """Per task, the jobs of its npu ISA program (``programs.txt`` format 2, no segments).
 
-    A is at the start of npu's data block and ADDR_B already inside the
-    segment's stage block; C is taken relative to the task's ``c_base``.
+    A is at the start of npu's data block and ADDR_B within the task's whole
+    B; C is taken relative to the task's ``c_base``.
     """
     words = isa.unpack((package / 'programs.bin').read_bytes())
-    segments, c_base = [], 0
-    for line in (package / 'programs.txt').read_text().split('\n'):
-        f = line.split()
-        if f and f[0] == 'task':
-            c_base = int(f[9])
-        elif f and f[0] == 'seg':
-            offset, length = int(f[1]), int(f[2])
-            trace = isa_sim.run(words[offset:offset + length], np.zeros(1 << 24, np.uint8), log_jobs=True)
-            segments.append([(m, n, k, a, b, c - c_base) for m, n, k, a, b, c in trace.jobs_log])
-    return segments
+    lines = [line.split() for line in (package / 'programs.txt').read_text().split('\n') if line.strip()]
+    assert lines[0][:2] == ['npu-programs', '2'], lines[0]
+    tasks = []
+    for f in lines[1:]:
+        # task <id> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
+        #      <word_offset> <length> <weight_offset> <b_bytes> <nrel> <rel>...
+        assert f[0] == 'task' and len(f) == 16 + int(f[15]), f   # no seg lines
+        c_base, offset, length = int(f[9]), int(f[11]), int(f[12])
+        trace = isa_sim.run(words[offset:offset + length], np.zeros(1 << 24, np.uint8), log_jobs=True)
+        tasks.append([(m, n, k, a, b, c - c_base) for m, n, k, a, b, c in trace.jobs_log])
+    return tasks
 
 
-def read_rv_programs(package: Path) -> tuple[list[int], list[tuple[list[int], list[list[int]]]]]:
-    """``rv_programs.txt`` format 2: the header numbers and, per task, its numbers and its segs'."""
+#: The numbers of a format-4 kernel and task line, in order (package/programs.cpp writePrograms).
+KERNEL_FIELDS = ('index', 'offset', 'bin_bytes', 'mem_bytes')
+TASK_FIELDS = ('id', 'kernel', 'm', 'n', 'k', 'tm', 'tn', 'tk', 'a_bytes', 'c_base', 'c_bytes', 'b_base',
+               'weight_offset', 'b_bytes')
+
+
+def read_rv_programs(package: Path) -> tuple[list[int], list[list[int]], list[list[int]]]:
+    """``rv_programs.txt`` format 4: the header numbers, the kernels (KERNEL_FIELDS) and
+    the tasks (TASK_FIELDS)."""
     lines = [line.split() for line in (package / 'rv_programs.txt').read_text().split('\n') if line.strip()]
     header = lines[0]
-    assert header[:2] == ['rv-programs', '2'] and len(header) == 8, header
-    tasks: list[tuple[list[int], list[list[int]]]] = []
+    assert header[:2] == ['rv-programs', '4'] and len(header) == 7, header
+    kernels: list[list[int]] = []
+    tasks: list[list[int]] = []
     for f in lines[1:]:
-        if f[0] == 'task':
-            assert len(f) == 13, f
-            tasks.append(([int(v) for v in f[1:]], []))
+        if f[0] == 'kernel' and not tasks:
+            assert len(f) == 1 + len(KERNEL_FIELDS), f
+            kernels.append([int(v) for v in f[1:]])
         else:
-            assert f[0] == 'seg' and len(f) == 5 and tasks, f
-            tasks[-1][1].append([int(v) for v in f[1:]])
-    return [int(v) for v in header[2:]], tasks
+            assert f[0] == 'task' and len(f) == 1 + len(TASK_FIELDS), f   # no seg lines
+            tasks.append([int(v) for v in f[1:]])
+    rows, columns, max_k, kernel_count, task_count = (int(v) for v in header[2:])
+    assert (len(kernels), len(tasks)) == (kernel_count, task_count), header
+    return [rows, columns, max_k], kernels, tasks
 
 
 def rv_jobs(package: Path, base=0x0010_0000, data_base=0x0080_0000) -> list[list[Job]]:
-    """Per (task, segment), the jobs the one kernel issues, as offsets like npu_jobs.
+    """Per task, the jobs its kernel issues in its one run, as offsets like npu_jobs.
 
-    Before each run the parameter block is written as librv_npu_rt writes it;
-    the kernel may read it and nothing else of the data block.
+    The kernel reads nothing of the data block (no parameter block since
+    issue #219): its shape and offsets are built in.
     """
-    (rows, columns, max_k, bin_bytes, mem_bytes, count), tasks = read_rv_programs(package)
-    kernel = (package / 'rv_programs.bin').read_bytes()
-    assert len(kernel) == bin_bytes > 0 and mem_bytes >= bin_bytes, (len(kernel), bin_bytes, mem_bytes)
-    assert len(tasks) == count
-    segments = []
-    for index, (task, segs) in enumerate(tasks):
-        tid, m, n, k, tm, tn, tk, a_bytes, c_base, c_bytes, b_base, nseg = task
-        assert tid == index and nseg == len(segs) > 0
+    _, kernels, tasks = read_rv_programs(package)
+    blob = (package / 'rv_programs.bin').read_bytes()
+    at = 0
+    for index, offset, bin_bytes, mem_bytes in kernels:
+        # The images back to back in index order, each a multiple of 8 bytes.
+        assert offset == at and bin_bytes > 0 and bin_bytes % 8 == 0 and mem_bytes >= bin_bytes
+        at += bin_bytes
+    assert at == len(blob), (at, len(blob))
+    jobs = []
+    for index, task in enumerate(tasks):
+        tid, kernel, m, n, k, tm, tn, tk, a_bytes, c_base, c_bytes, b_base, weight_offset, b_bytes = task
+        assert tid == index and 0 <= kernel < len(kernels)
         plan = GemmPlan(m, n, k, tm, tn, tk)
-        # The data block: parameters, A, C, the B window (spec/layout.py data_layout).
-        assert a_bytes == plan.a_bytes and c_bytes == plan.c_bytes
-        assert c_base == align(PARAM_BYTES + a_bytes, BLOCK_ALIGN), (c_base, a_bytes)
-        assert b_base == align(c_base + c_bytes, BLOCK_ALIGN), (b_base, c_base, c_bytes)
-        expect_lo = 0
-        for ni_lo, ni_hi, weight_offset, b_bytes in segs:
-            assert ni_lo == expect_lo and ni_lo < ni_hi <= plan.nt, (ni_lo, ni_hi, plan.nt)
-            assert b_bytes == (ni_hi - ni_lo) * plan.b_panel
-            expect_lo = ni_hi
-            cpu = Rv32(kernel, mem_bytes, base, data_base, param_block(plan, ni_lo, ni_hi, c_base, b_base))
-            cpu.run()
-            assert cpu.done == 0, f'DONE code {cpu.done}'
-            segments.append([(mm, nn, kk, a - data_base - PARAM_BYTES, b - data_base - b_base,
-                              c - data_base - c_base) for mm, nn, kk, a, b, c in cpu.jobs])
-        assert expect_lo == plan.nt
-    return segments
+        # The data block: A at 0, C, the whole B (spec/layout.py data_layout).
+        layout = data_layout(plan)
+        assert (a_bytes, c_base, c_bytes, b_base, b_bytes) == (
+            layout.a_bytes, layout.c_base, layout.c_bytes, layout.b_base, layout.b_bytes), task
+        assert layout.a_base == 0 and c_base == align(a_bytes, BLOCK_ALIGN), (c_base, a_bytes)
+        _, offset, bin_bytes, mem_bytes = kernels[kernel]
+        cpu = Rv32(blob[offset:offset + bin_bytes], mem_bytes, base, data_base)
+        cpu.run()
+        assert cpu.done == 0, f'DONE code {cpu.done}'
+        assert not cpu.param_loads, sorted(cpu.param_loads)
+        jobs.append([(mm, nn, kk, a - data_base, b - data_base - b_base,
+                      c - data_base - c_base) for mm, nn, kk, a, b, c in cpu.jobs])
+    return jobs
 
 
 @unittest.skipUnless(tool_is_built(), 'pynqo-backend is not built')
 class RiscvNpuBackendTests(unittest.TestCase):
-    def check(self, m: int, k: int, n: int, segment_bytes: int, segments: int) -> None:
+    def check(self, m: int, k: int, n: int) -> None:
+        """Both devices run the task once, over its whole B."""
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            run_backend(write_model(d / 'in-npu', 'npu', m, k, n), d / 'npu', 'cpu,npu', segment_bytes)
-            run_backend(write_model(d / 'in-rv', 'risc_v_npu', m, k, n), d / 'rv', 'cpu,risc_v_npu',
-                        segment_bytes)
+            run_backend(write_model(d / 'in-npu', 'npu', m, k, n), d / 'npu', 'cpu,npu')
+            run_backend(write_model(d / 'in-rv', 'risc_v_npu', m, k, n), d / 'rv', 'cpu,risc_v_npu')
             expected = npu_jobs(d / 'npu')
             got = rv_jobs(d / 'rv')
-            self.assertEqual(len(got), segments)
-            self.assertTrue(all(got), 'a segment issued no job')
+            self.assertEqual(len(got), 1)
+            self.assertTrue(got[0], 'the task issued no job')
             self.assertEqual(got, expected)
             # The delegate table: the subgraph's argument and result, M x K
             # INT8 in and M x N INT32 out, however many K chunks the device runs.
@@ -472,45 +468,41 @@ class RiscvNpuBackendTests(unittest.TestCase):
             self.assertEqual((d / 'rv' / 'weights.bin').read_bytes(),
                              (d / 'npu' / 'weights.bin').read_bytes())
             table = (d / 'rv' / 'rv_programs.txt').read_text().split('\n')
-            self.assertTrue(table[0].startswith('rv-programs 2 16 16 256 '))
-            blob = (d / 'rv' / 'rv_programs.bin').read_bytes()
-            self.assertEqual(len(blob) % 8, 0)
-            self.assertEqual(int(table[0].split()[5]), len(blob))
+            self.assertEqual(table[0], 'rv-programs 4 16 16 256 1 1')
             # The driver gets M, N, K and tk; it sums ceil(K / tk) planes.
-            self.assertEqual(table[1].split()[:8], ['task', '0', str(m), str(n), str(k), str(min(m, 16)),
+            self.assertEqual(table[2].split()[:9], ['task', '0', '0', str(m), str(n), str(k), str(min(m, 16)),
                                                     str(min(n, 16)), str(min(k, 256))])
             # rv_programs.json mirrors the table.
-            header, tasks = read_rv_programs(d / 'rv')
+            _, kernels, tasks = read_rv_programs(d / 'rv')
             summary = json.loads((d / 'rv' / 'rv_programs.json').read_text())
-            self.assertEqual(summary['format'], 'rv-programs/2')
-            self.assertEqual((summary['bin_bytes'], summary['mem_bytes'], len(summary['tasks'])),
-                             (header[3], header[4], header[5]))
-            for entry, (task, segs) in zip(summary['tasks'], tasks, strict=True):
-                self.assertEqual([entry[key] for key in ('id', 'm', 'n', 'k', 'tm', 'tn', 'tk', 'a_bytes',
-                                                         'c_base', 'c_bytes', 'b_base')], task[:11])
-                self.assertEqual([[s[key] for key in ('ni_lo', 'ni_hi', 'weight_offset', 'b_bytes')]
-                                  for s in entry['segments']], segs)
+            self.assertEqual(summary['format'], 'rv-programs/4')
+            for gone in ('segment_bytes', 'param_bytes', 'bin_bytes', 'mem_bytes'):
+                self.assertNotIn(gone, summary)
+            for entry, kernel in zip(summary['kernels'], kernels, strict=True):
+                self.assertEqual([entry[key] for key in KERNEL_FIELDS], kernel)
+            for entry, task in zip(summary['tasks'], tasks, strict=True):
+                self.assertNotIn('segments', entry)
+                self.assertEqual([entry[key] for key in TASK_FIELDS], task)
 
-    def test_one_segment_with_partial_tiles(self):
-        self.check(33, 320, 20, 4 << 20, 1)
+    def test_partial_tiles(self):
+        self.check(33, 320, 20)
 
-    def test_segments_and_a_narrow_last_tile(self):
-        # One B panel per segment: three runs of the kernel, the last one narrow.
-        self.check(17, 300, 40, 1, 3)
+    def test_a_narrow_last_tile(self):
+        # Three column tiles, the last one narrow.
+        self.check(17, 300, 40)
 
     def test_single_tile(self):
-        self.check(4, 8, 8, 4 << 20, 1)
+        self.check(4, 8, 8)
 
-    def test_several_k_chunks_and_segments(self):
-        # Three K chunks (600 = 256 + 256 + 88), three row tiles, four segments.
-        self.check(40, 600, 50, 1, 4)
+    def test_several_k_chunks_and_column_tiles(self):
+        # Three K chunks (600 = 256 + 256 + 88), three row tiles, four column tiles.
+        self.check(40, 600, 50)
 
-    def test_segments_of_two_panels(self):
-        # b_panel = 100 * 16 bytes: two column tiles per segment over five.
-        self.check(20, 100, 70, 3200, 3)
+    def test_five_column_tiles(self):
+        self.check(20, 100, 70)
 
     def test_one_row_and_a_ragged_k(self):
-        self.check(1, 513, 33, 1, 3)
+        self.check(1, 513, 33)
 
     def test_a_subgraph_that_is_not_one_matmul_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -520,7 +512,7 @@ class RiscvNpuBackendTests(unittest.TestCase):
             # A non-zero accumulator: the delegate has only the activation as input.
             module.write_text(module.read_text().replace('arith.constant 0 : i32', 'arith.constant 1 : i32'))
             with self.assertRaisesRegex(RuntimeError, 'one claimable linalg.matmul'):
-                run_backend(model, d / 'rv', 'cpu,risc_v_npu', 4 << 20)
+                run_backend(model, d / 'rv', 'cpu,risc_v_npu')
 
 
 if __name__ == '__main__':
