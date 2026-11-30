@@ -3,14 +3,18 @@
 # ../npu. Names (namespace, targets) differ from ../npu's so both link into
 # one pynqo-backend.
 #
-#   RvNpuCodegen  spec/ (layout, Pack), mlir/ (LowerToRiscv: the kernel,
-#                 built from upstream dialects, and its conversion to the
-#                 LLVM dialect), codegen/ (the embedded CVA6 runtime) and
+#   RvNpuCodegen  spec/ (layout, Pack), mlir/ (one kernel per GEMM shape:
+#                 subgraph, tiling, pipeline, convert-linalg-to-pynqo,
+#                 convert-pynqo-to-llvm), codegen/ (the embedded CVA6 runtime) and
 #                 package/ (planProgram, rv_programs.*); linked by
 #                 pynqo-backend only. compile.cpp (the Delegate) and
 #                 codegen/rv_codegen.cpp (in-process RV32IMC codegen, which
 #                 needs PYNQO_HAVE_RISCV) are compiled into pynqo-backend
 #                 itself.
+#
+# mlir/ uses the pynqo dialect (../../dialect/pynqo): RvNpuCodegen includes
+# its header and waits for its generated .inc files (PynqoOpsIncGen), but
+# links MLIR alone; pynqo-backend links PynqoDialect.
 #
 # The claim rule, allow_op.h, is header-only and upstream MLIR only:
 # pynqo-middle-end includes it and never adds this folder. Includes inside
@@ -33,9 +37,15 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 add_library(RvNpuCodegen STATIC
   spec/layout.cpp
   spec/pack.cpp
-  mlir/lower_to_riscv.cpp
+  mlir/subgraph.cpp
+  mlir/tiling.cpp
+  mlir/pipeline.cpp
+  mlir/linalg_to_pynqo.cpp
+  mlir/pynqo_to_llvm.cpp
   codegen/runtime.cpp
   package/programs.cpp)
-target_include_directories(RvNpuCodegen PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(RvNpuCodegen PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
+  $<TARGET_PROPERTY:PynqoDialect,INTERFACE_INCLUDE_DIRECTORIES>)
+add_dependencies(RvNpuCodegen PynqoOpsIncGen)
 llvm_update_compile_flags(RvNpuCodegen)
 target_link_libraries(RvNpuCodegen PUBLIC MLIR)

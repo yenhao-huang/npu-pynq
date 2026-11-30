@@ -184,6 +184,25 @@ class ExportToolLinkTest(unittest.TestCase):
                     self.assertEqual(delimiter, '"')
                     self.assertTrue(name.startswith('mlir/'), name)
 
+    def test_pynqo_dialect_is_backend_only_and_device_free(self):
+        # backend/dialect/pynqo (issue #219): pynqo.gemm, shared by the
+        # delegates, linked by pynqo-backend alone, never by the middle end
+        # nor by a codegen library, and knowing no device.
+        dialect = EXPORT / 'backend' / 'dialect' / 'pynqo'
+        self.assertEqual(link_libraries(dialect / 'CMakeLists.txt', 'PynqoDialect'), ['MLIR'])
+        self.assertIn('PynqoDialect', link_libraries(EXPORT / 'backend' / 'CMakeLists.txt', 'pynqo-backend'))
+        for path in sorted([*dialect.glob('*.cpp'), *dialect.glob('*.h')]):
+            for _, name in includes(path):
+                with self.subTest(path=path.name, include=name):
+                    self.assertTrue(name.startswith('mlir/') or name.startswith('Pynqo'), name)
+        middle = EXPORT / 'middle-end'
+        cmake = re.sub(r'#.*', '', (middle / 'CMakeLists.txt').read_text(encoding='utf-8'))
+        self.assertNotIn('dialect/pynqo', cmake)
+        self.assertNotIn('PynqoDialect', cmake)
+        for path in sorted([*middle.rglob('*.cpp'), *middle.rglob('*.h')]):
+            with self.subTest(path=path.relative_to(middle).as_posix()):
+                self.assertNotIn('PynqoDialect', path.read_text(encoding='utf-8'))
+
     def test_codegen_library_is_never_shared(self):
         for folder, codegen, _ in DEVICE_LIBRARIES:
             with self.subTest(library=codegen):

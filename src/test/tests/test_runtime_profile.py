@@ -28,7 +28,7 @@ class FakeClock:
         return self.now
 
 
-PROGRAM = {'index': 0, 'm': 4, 'n': 4, 'k': 8, 'segments': 1, 'calls': 2, 'call_ns_min': 400,
+PROGRAM = {'index': 0, 'm': 4, 'n': 4, 'k': 8, 'calls': 2, 'call_ns_min': 400,
            'call_ns_max': 600, 'prepare_activation_ns': 100, 'prepare_weights_ns': 300,
            'npu_run_ns': 500, 'reduce_output_ns': 100, 'npu_run_cycles': 30, 'polls': 7, 'jobs': 2,
            'prepare_activation_bytes': 64, 'prepare_weights_bytes': 64, 'reduce_output_bytes': 128}
@@ -196,9 +196,9 @@ def write_package(root: Path) -> tuple[np.ndarray, np.ndarray]:
              0x20 << 56,                             # RUN
              0x01 << 56]                             # END
     (root / 'programs.bin').write_bytes(struct.pack(f'<{len(words)}Q', *words))
-    (root / 'programs.txt').write_text('npu-programs 1 16 16 256 6 1\n'
-                                       'task 0 4 4 8 16 16 256 32 32 256 1\n'
-                                       'seg 0 6 0 32 1 2\n')
+    # Format 2 (issue #219): word_offset 0, 6 words, B at 0 (32 bytes), one relocation (word 2).
+    (root / 'programs.txt').write_text('npu-programs 2 16 16 256 6 1\n'
+                                       'task 0 4 4 8 16 16 256 32 32 256 0 6 0 32 1 2\n')
     (root / 'weights.bin').write_bytes(b.tobytes())
     return a, b
 
@@ -225,8 +225,9 @@ class NpuPhaseTests(unittest.TestCase):
                     self.assertEqual(lib.npu_rt_execute(0, buffers, 2), 0)
                     np.testing.assert_array_equal(c, a.astype(np.int32) @ b.astype(np.int32))
                 [row] = backend.phase_stats()
-                self.assertEqual({k: row[k] for k in ('m', 'n', 'k', 'segments', 'calls', 'jobs')},
-                                 {'m': 4, 'n': 4, 'k': 8, 'segments': 1, 'calls': 3, 'jobs': 3})
+                self.assertNotIn('segments', row)
+                self.assertEqual({k: row[k] for k in ('m', 'n', 'k', 'calls', 'jobs')},
+                                 {'m': 4, 'n': 4, 'k': 8, 'calls': 3, 'jobs': 3})
                 self.assertEqual((row['prepare_activation_bytes'], row['prepare_weights_bytes'],
                                   row['reduce_output_bytes']), (3 * 32, 3 * 32, 3 * 64))
                 phases = (row['prepare_activation_ns'] + row['prepare_weights_ns'] + row['npu_run_ns']

@@ -1,13 +1,16 @@
 """The risc_v_npu delegate backend: librv_npu_rt (src/vendors/risc_v_npu/driver/rv_npu_rt).
 
 The device is the NPU built with the CVA6 RISC-V scalar core: each delegate
-call runs the package's one RISC-V GEMM kernel on CVA6 once per segment,
-reading a parameter block librv_npu_rt writes first; the kernel issues the
-GEMM jobs. As for npu, the overlay is loaded with ``pynq.Overlay`` and the
-buffers CVA6 and the NPU reach are allocated with ``pynq.allocate``; they are
-handed to ``rv_npu_rt_load`` through its C interface. There is no simulator: npu_pynq's SIM is a model of
-the 64-bit ISA and cannot run RISC-V, so a package for risc_v_npu runs only on
-the board with the CVA6 overlay.
+call stages the task's whole B and runs the task's RISC-V GEMM kernel (one
+per GEMM shape, with the task's offsets built in) on CVA6 once; the kernel
+issues the GEMM jobs. There are no segments and no parameter block (issue
+#219), so the io buffer holds the largest task's A, C and B together; when it
+cannot be allocated the backend says so (DelegateError) with its size. As
+for npu, the overlay is loaded with ``pynq.Overlay`` and the buffers CVA6 and
+the NPU reach are allocated with ``pynq.allocate``; they are handed to
+``rv_npu_rt_load`` through its C interface. There is no simulator: npu_pynq's
+SIM is a model of the 64-bit ISA and cannot run RISC-V, so a package for
+risc_v_npu runs only on the board with the CVA6 overlay.
 
 The delegate contract is npu's (``pynqo-package/3``): ``__delegate__(id, in,
 out)`` reaches ``rv_npu_rt_execute(index, ...)`` with the package's own index
@@ -31,7 +34,7 @@ from . import DelegateError, build_library
 DRIVER = Path(__file__).resolve().parents[2] / 'vendors' / 'risc_v_npu' / 'driver' / 'rv_npu_rt'
 SOURCES = ('load.cpp', 'execute.cpp', 'pynq.cpp', 'profile.cpp')
 # rv_npu_rt.h, RV_NPU_RT_PHASE_FIELDS, in order
-PHASE_FIELDS = ('m', 'n', 'k', 'segments', 'calls', 'call_ns_min', 'call_ns_max',
+PHASE_FIELDS = ('m', 'n', 'k', 'calls', 'call_ns_min', 'call_ns_max',
                 'prepare_activation_ns', 'prepare_weights_ns', 'npu_run_ns', 'reduce_output_ns',
                 'npu_run_cycles', 'polls', 'jobs',
                 'prepare_activation_bytes', 'prepare_weights_bytes', 'reduce_output_bytes')
@@ -97,7 +100,15 @@ class RiscvNpuBackend:
         platform = Platform()
         platform.mmio = getattr(overlay, accelerator).mmio.array.ctypes.data
         for name, size in (('io', sizes[0]), ('code', sizes[1])):
-            buf = allocate(shape=(max(int(size), 8),), dtype='u1', cacheable=False)
+            try:
+                buf = allocate(shape=(max(int(size), 8),), dtype='u1', cacheable=False)
+            except Exception as error:   # pynq raises RuntimeError (or MemoryError) on CMA exhaustion
+                self.close()
+                raise DelegateError(
+                    f'risc_v_npu: could not allocate the {name} buffer of {int(size)} bytes '
+                    f'({int(size) / 2**20:.1f} MiB) from contiguous memory (CMA); the largest '
+                    f'task stages its whole B there. Free CMA (close other overlays or '
+                    f'buffers) or check CmaFree in /proc/meminfo: {error}') from error
             self.buffers.append(buf)
             setattr(platform, name, Buffer(buf.ctypes.data, int(buf.physical_address), int(size)))
         self.platform = platform

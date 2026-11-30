@@ -1,9 +1,9 @@
 /* The board backend: start the RISC-V kernel on CVA6 and wait for it.
  *
  * CSR window of the npu_accelerator (spec/abi.py, the npu_pynq ABI 2.0 plus
- * RISCV_SCALAR_CORE): PROG_ADDR is CVA6's boot address (the kernel's one slot
- * at the start of the code buffer, the same for every run), PROG_LEN its
- * image size in 64-bit words rounded up, DATA_BASE the io
+ * RISCV_SCALAR_CORE): PROG_ADDR is CVA6's boot address (the slot of the
+ * program's kernel in the code buffer), PROG_LEN its image size in 64-bit
+ * words, DATA_BASE the io
  * buffer; ISA_CONTROL starts CVA6, ISA_STATUS reports RUNNING / DONE / ERROR /
  * BUSY. The run ends when the program writes DONE (0 = success, otherwise
  * ISA_ERROR = the code) or the MMIO block latches a fault.
@@ -70,11 +70,12 @@ bool rv_npu_rt::checkOverlay(volatile uint32_t *r, std::string &error) {
   return true;
 }
 
-int32_t rv_npu_rt::pynqRun() {
+int32_t rv_npu_rt::pynqRun(const Program &p) {
+  const Kernel &kernel = rt.kernels[p.kernel];
   volatile uint32_t *r = rt.mmio;
   barrier();
-  r[REG_PROG_ADDR / 4] = rt.code.phys;
-  r[REG_PROG_LEN / 4] = (rt.kernel.binBytes + 7u) / 8u;
+  r[REG_PROG_ADDR / 4] = rt.code.phys + kernel.slot;
+  r[REG_PROG_LEN / 4] = kernel.binBytes / 8u;
   r[REG_DATA_BASE / 4] = rt.io.phys;
   barrier();
   r[REG_ISA_CONTROL / 4] = 1;

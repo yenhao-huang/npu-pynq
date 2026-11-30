@@ -9,10 +9,8 @@ A logical ``C[M, N] = A[M, K] @ B[K, N]`` (INT8 x INT8 -> INT32) is split into
 ``C``  ``c_base + c_offset(kc, mi, ni)``, ``m_i x n_i`` INT32 partial sums
 
 Every block starts 8-byte aligned. B is stored column-tile-major: column tile
-``ni`` is one contiguous panel holding its K chunks in order, so any range of
-output columns is one contiguous block of the weight (a *segment* that can be
-streamed into a small DMA window), and a REPEATed GEMM with post-increment
-walks the tiles of one K chunk by stepping one panel. C keeps one partial
+``ni`` is one contiguous panel holding its K chunks in order, and a job's B
+tile is found by stepping whole panels. C keeps one partial
 plane per K chunk; librv_npu_rt sums the planes while unpacking C, so the
 delegate's output is the ``M x N`` product (``unpack_c`` below returns the
 planes apart, for tests).
@@ -22,15 +20,14 @@ copy; plan 2026-1112-003 section 6.2). Changes from the source: ``align``,
 ``Limits`` and ``LayoutError`` are defined here instead of coming from
 npu_pynq's ``isa.py`` (this device has no 64-bit ISA), the ISA encoder
 ``encode`` is left out (the RISC-V kernel replaces it), and ``DataLayout``
-states where the kernel's parameter block, A, C and the staged B segment sit
-relative to ``data_base``.
+states where A, C and the staged B sit
+relative to ``data_base``. Unlike npu_pynq, risc_v_npu has no segments
+(issue #219): every task stages its whole B and runs once.
 
-One parameterized RV32IMC kernel serves every task and segment of a package
-(issue #206). Before each segment run the driver writes ``PARAM_BYTES`` bytes
-at ``data_base``: ``PARAM_WORDS`` little-endian int32 words, word ``i`` at
-``data_base + 4 * i``, indexed by the ``PARAM_*`` constants below.
-The compiler's generated mmio.h carries the same names as byte
-offsets (``RVNPU_PARAM_<NAME>`` = ``4 * PARAM_<NAME>``).
+The package holds one RV32IMC kernel per GEMM shape (issue #219): the
+kernel has its task's plan and data layout built in, so there is no
+parameter block; the driver stages A and the whole B and starts the task's
+kernel.
 """
 
 from __future__ import annotations
@@ -123,11 +120,6 @@ class GemmPlan:
     def b_bytes(self) -> int:
         return self.nt * self.b_panel
 
-    def segments(self, limit: int) -> list[tuple[int, int]]:
-        """Column-tile ranges whose B blocks are at most ``limit`` bytes (>= 1 tile)."""
-        per = max(1, limit // self.b_panel)
-        return [(lo, min(lo + per, self.nt)) for lo in range(0, self.nt, per)]
-
     # -- C ----------------------------------------------------------------
     def c_tile_stride(self, mi: int) -> int:
         return align(4 * self.m_i(mi) * self.tn)
@@ -194,36 +186,8 @@ def unpack_c(plan: GemmPlan, buffer: np.ndarray) -> np.ndarray:
     return out
 
 
-#: Alignment of the C planes and of the B stage window inside the data block.
+#: Alignment of the C planes and of the staged B inside the data block.
 BLOCK_ALIGN = 64
-
-# -- kernel parameter block ---------------------------------------------------
-#: Word indices of the parameter block at ``data_base`` (one int32 each).
-PARAM_M = 0          #: plan.m
-PARAM_N = 1          #: plan.n
-PARAM_K = 2          #: plan.k
-PARAM_TM = 3         #: plan.tm
-PARAM_TN = 4         #: plan.tn
-PARAM_TK = 5         #: plan.tk
-PARAM_MT = 6         #: ceil(M / TM)
-PARAM_KT = 7         #: ceil(K / TK)
-PARAM_NT = 8         #: ceil(N / TN)
-PARAM_NI_LO = 9      #: the segment's first column tile
-PARAM_NI_HI = 10     #: the segment's end column tile (exclusive)
-PARAM_A_BASE = 11    #: DataLayout.a_base (= PARAM_BYTES)
-PARAM_C_BASE = 12    #: DataLayout.c_base
-PARAM_B_BASE = 13    #: DataLayout.b_base (not biased by NI_LO; the kernel subtracts NI_LO * B_PANEL)
-PARAM_B_PANEL = 14   #: plan.b_panel
-PARAM_C_PLANE = 15   #: plan.c_plane_bytes()
-
-#: Parameter names in word order (``PARAM_NAMES[i]`` is word ``i``).
-PARAM_NAMES = ('M', 'N', 'K', 'TM', 'TN', 'TK', 'MT', 'KT', 'NT', 'NI_LO', 'NI_HI',
-               'A_BASE', 'C_BASE', 'B_BASE', 'B_PANEL', 'C_PLANE')
-PARAM_WORDS = len(PARAM_NAMES)
-#: Bytes of the parameter block; A starts right after it.
-PARAM_BYTES = 64
-assert 4 * PARAM_WORDS == PARAM_BYTES
-assert all(globals()[f'PARAM_{name}'] == i for i, name in enumerate(PARAM_NAMES))
 
 
 @dataclass(frozen=True)
@@ -232,11 +196,9 @@ class DataLayout:
 
     Unlike npu_pynq, whose loader patches every ADDR_B word to wherever the
     stage buffer sits, the RISC-V kernel is not patched after it is linked: it
-    reads ``DATA_BASE`` and adds the offsets it finds in the parameter block
-    at ``data_base`` (``PARAM_BYTES`` bytes, before A). So the staged B
-    segment lives inside the same block, after C. The driver copies segment
-    ``s``'s weights to ``data_base + b_base`` and writes its parameter block
-    before running segment ``s``.
+    reads ``DATA_BASE`` and adds the offsets built into it. So the staged B
+    lives inside the same block, after C. The driver copies the task's whole
+    B to ``data_base + b_base`` before the run.
     """
 
     a_base: int
@@ -244,31 +206,17 @@ class DataLayout:
     c_base: int
     c_bytes: int
     b_base: int
-    b_bytes: int      # the largest segment's B block
+    b_bytes: int      # the task's whole B (plan.b_bytes)
 
     @property
     def total_bytes(self) -> int:
         return self.b_base + self.b_bytes
 
 
-def data_layout(plan: GemmPlan, segment_limit: int) -> DataLayout:
-    """Parameters at 0, A at ``PARAM_BYTES``, C at the next 64-byte boundary,
-    the B stage window after C."""
-    a_base = PARAM_BYTES
+def data_layout(plan: GemmPlan) -> DataLayout:
+    """A at 0, C at the next 64-byte boundary, the whole B after C."""
+    a_base = 0
     c_base = align(a_base + plan.a_bytes, BLOCK_ALIGN)
     b_base = align(c_base + plan.c_bytes, BLOCK_ALIGN)
-    b_bytes = max((hi - lo) * plan.b_panel for lo, hi in plan.segments(segment_limit))
-    return DataLayout(a_base, plan.a_bytes, c_base, plan.c_bytes, b_base, b_bytes)
+    return DataLayout(a_base, plan.a_bytes, c_base, plan.c_bytes, b_base, plan.b_bytes)
 
-
-def param_block(plan: GemmPlan, layout: DataLayout, ni_lo: int, ni_hi: int) -> np.ndarray:
-    """The ``PARAM_WORDS`` int32 words the driver writes at ``data_base`` before
-    running the segment ``[ni_lo, ni_hi)`` of ``plan``."""
-    words = np.zeros(PARAM_WORDS, '<i4')
-    words[[PARAM_M, PARAM_N, PARAM_K]] = plan.m, plan.n, plan.k
-    words[[PARAM_TM, PARAM_TN, PARAM_TK]] = plan.tm, plan.tn, plan.tk
-    words[[PARAM_MT, PARAM_KT, PARAM_NT]] = plan.mt, plan.kt, plan.nt
-    words[[PARAM_NI_LO, PARAM_NI_HI]] = ni_lo, ni_hi
-    words[[PARAM_A_BASE, PARAM_C_BASE, PARAM_B_BASE]] = layout.a_base, layout.c_base, layout.b_base
-    words[[PARAM_B_PANEL, PARAM_C_PLANE]] = plan.b_panel, plan.c_plane_bytes()
-    return words

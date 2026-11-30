@@ -4,7 +4,7 @@
 // layout.h (a C++ port of spec/layout.py), renamed to
 // mlir::rvnpu. The matrix core is the same in both builds, so the A, B and C
 // layouts are too; keep the two copies in step. There is no ISA encoder here:
-// on the CVA6 build the jobs are issued by a RISC-V program (LowerToRiscv).
+// on the CVA6 build the jobs are issued by a RISC-V program (the kernel built in mlir/).
 //
 //===----------------------------------------------------------------------===//
 #ifndef BACKEND_DELEGATES_RISC_V_NPU_SPEC_LAYOUT_H

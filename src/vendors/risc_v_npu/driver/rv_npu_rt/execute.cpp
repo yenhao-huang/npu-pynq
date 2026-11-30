@@ -1,14 +1,14 @@
-/* One delegate call: pack A, run the kernel once per segment, unpack C.
+/* One delegate call: pack A, stage B, run the kernel once, unpack C.
  *
  * A and C tile layouts are those of src/vendors/risc_v_npu/spec/layout.py
  * (the same as npu_pynq's): A tiles per (row tile, K chunk), 8-byte aligned,
- * from io + 64 (DataLayout.a_base; the parameter block takes io + 0); C as
+ * from io + 0 (DataLayout.a_base); C as
  * one plane of INT32 tiles per K chunk. Unpacking sums the planes, so the
  * caller's output is the M x N INT32 product, the delegated subgraph's
  * result. The sum wraps modulo 2^32, exactly as libnpu_rt's reduceOutput
- * (src/vendors/npu_pynq/driver/npu_rt/execute.cpp). Before each segment run
- * its B block is copied to io + b_base and the parameter block (rv_npu_rt.h
- * ParamWord) is written to io + 0.
+ * (src/vendors/npu_pynq/driver/npu_rt/execute.cpp). Before the run the
+ * program's whole B is copied to io + b_base. There are no segments and no
+ * parameter block (issue #219): the program's kernel has its offsets built in.
  */
 #include "rv_npu_rt.h"
 
@@ -71,34 +71,10 @@ void reduceOutput(const Program &p, const uint8_t *src, int32_t *c) {
   }
 }
 
-/* The 16 words the kernel reads from DATA_BASE + 0 for this segment. */
-void writeParams(const Program &p, const Segment &g, uint8_t *io) {
-  int32_t words[PARAM_WORDS];
-  words[PARAM_M] = p.m;
-  words[PARAM_N] = p.n;
-  words[PARAM_K] = p.k;
-  words[PARAM_TM] = p.tm;
-  words[PARAM_TN] = p.tn;
-  words[PARAM_TK] = p.tk;
-  words[PARAM_MT] = ceilDiv(p.m, p.tm);
-  words[PARAM_KT] = ceilDiv(p.k, p.tk);
-  words[PARAM_NT] = ceilDiv(p.n, p.tn);
-  words[PARAM_NI_LO] = g.niLo;
-  words[PARAM_NI_HI] = g.niHi;
-  words[PARAM_A_BASE] = static_cast<int32_t>(kParamBytes);
-  words[PARAM_C_BASE] = p.cBase;
-  words[PARAM_B_BASE] = p.bBase;   // not biased by NI_LO: the kernel subtracts NI_LO * B_PANEL
-  words[PARAM_B_PANEL] = bPanel(p);
-  words[PARAM_C_PLANE] = cPlane(p);
-  // io is uncached; the ARM is little-endian, as the block is defined.
-  std::memcpy(io, words, kParamBytes);
-}
-
-/* Stage segment g: its B block at io + b_base, then its parameter block. */
-void prepareWeights(const Program &p, const Segment &g) {
+/* Stage the program's whole B at io + b_base. */
+void prepareWeights(const Program &p) {
   uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
-  std::memcpy(io + p.bBase, rt.weights + g.weightOffset, g.bBytes);
-  writeParams(p, g, io);
+  std::memcpy(io + p.bBase, rt.weights + p.weightOffset, p.bBytes);
 }
 
 int fail(int64_t index, int32_t status) {
@@ -117,30 +93,21 @@ int executeProfiled(int64_t index, const Program &p, void **buffers) {
   enum { PREPARE_ACTIVATION, PREPARE_WEIGHTS, NPU_RUN, REDUCE_OUTPUT };
   PhaseStats &s = rt.phases[index];
   const int64_t cycles = rt.cycles, polls = rt.polls, jobs = rt.jobs;
-  int64_t staged = 0, npuRun = 0, prepareWeightsBytes = 0;
   uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
 
   const int64_t begin = nowNs();
-  prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io + kParamBytes);
-  int64_t t = nowNs();
-  recordEvent(index, PREPARE_ACTIVATION, begin, t);
-  const int64_t packed = t;
-  for (const Segment &g : p.segments) {
-    const int64_t t0 = t;
-    prepareWeights(p, g);
-    const int64_t t1 = nowNs();
-    int32_t status = pynqRun();
-    t = nowNs();
-    recordEvent(index, PREPARE_WEIGHTS, t0, t1);
-    recordEvent(index, NPU_RUN, t1, t);
-    staged += t1 - t0;
-    npuRun += t - t1;
-    prepareWeightsBytes += g.bBytes;
-    if (status)
-      return fail(index, status);
-  }
+  prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io);
+  const int64_t packed = nowNs();
+  recordEvent(index, PREPARE_ACTIVATION, begin, packed);
+  prepareWeights(p);
+  const int64_t staged = nowNs();
+  int32_t status = pynqRun(p);
+  const int64_t ran = nowNs();
+  recordEvent(index, PREPARE_WEIGHTS, packed, staged);
+  recordEvent(index, NPU_RUN, staged, ran);
+  if (status)
+    return fail(index, status);
   finish(p);
-  const int64_t ran = t;
   reduceOutput(p, io + p.cBase, static_cast<int32_t *>(buffers[1]));
   const int64_t end = nowNs();
   recordEvent(index, REDUCE_OUTPUT, ran, end);
@@ -150,14 +117,14 @@ int executeProfiled(int64_t index, const Program &p, void **buffers) {
   s.callMax = std::max(s.callMax, call);
   s.calls += 1;
   s.prepareActivation += packed - begin;
-  s.prepareWeights += staged;
-  s.npuRun += npuRun;
+  s.prepareWeights += staged - packed;
+  s.npuRun += ran - staged;
   s.reduceOutput += end - ran;
   s.npuRunCycles += rt.cycles - cycles;
   s.polls += rt.polls - polls;
   s.jobs += rt.jobs - jobs;
   s.prepareActivationBytes += static_cast<int64_t>(p.m) * p.k;
-  s.prepareWeightsBytes += prepareWeightsBytes;
+  s.prepareWeightsBytes += p.bBytes;
   s.reduceOutputBytes += static_cast<int64_t>(ceilDiv(p.k, p.tk)) * p.m * p.n * 4;
   return 0;
 }
@@ -173,13 +140,10 @@ extern "C" int rv_npu_rt_execute(int64_t index, void **buffers, int count) {
   if (rt.profile)
     return executeProfiled(index, p, buffers);
   uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
-  prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io + kParamBytes);
-  for (const Segment &g : p.segments) {
-    prepareWeights(p, g);
-    int32_t status = pynqRun();
-    if (status)
-      return fail(index, status);
-  }
+  prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io);
+  prepareWeights(p);
+  if (int32_t status = pynqRun(p))
+    return fail(index, status);
   finish(p);
   reduceOutput(p, io + p.cBase, static_cast<int32_t *>(buffers[1]));
   return 0;

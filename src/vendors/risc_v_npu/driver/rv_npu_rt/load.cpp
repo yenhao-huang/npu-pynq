@@ -1,25 +1,26 @@
-/* Load a package: the program table, the one GEMM kernel, and the weights.
+/* Load a package: the program table, the GEMM kernels, and the weights.
  *
- * rv_programs.txt (written by the back end's risc_v_npu delegate), format 2:
- *   rv-programs 2 <rows> <columns> <max_k> <bin_bytes> <mem_bytes> <count>
- *   task <id> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes> <b_base> <segments>
- *   seg <ni_lo> <ni_hi> <weight_offset> <b_bytes>
+ * rv_programs.txt (written by the back end's risc_v_npu delegate), format 4:
+ *   rv-programs 4 <rows> <columns> <max_k> <kernel_count> <task_count>
+ *   kernel <index> <offset> <bin_bytes> <mem_bytes>            (index 0, 1, ...)
+ *   task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
+ *        <b_base> <weight_offset> <b_bytes>                   (one line; id 0, 1, ...)
  *
- * rv_programs.bin is the package's single parameterized RV32IMC kernel
- * (<bin_bytes>). <mem_bytes> (>= <bin_bytes>) is what it uses from its load
- * address while it runs: the image plus .bss and the stack that crt0 places
- * after it. The kernel gets one slot of mem_bytes rounded up to 64 at offset 0
- * of the code buffer, filled once here; .data is not reloaded between runs.
- * Format 1 (one binary per task and segment) is not read any more.
+ * rv_programs.bin holds the package's RV32IMC kernels, one per GEMM shape,
+ * back to back: kernel i is <bin_bytes> (a multiple of 8) at <offset>.
+ * <mem_bytes> (>= <bin_bytes>) is what it uses from its load address while it
+ * runs: the image plus .bss and the stack that crt0 places after it. Each
+ * kernel gets its own slot of mem_bytes rounded up to 64 in the code buffer,
+ * slots in index order, filled once here; .data is not reloaded between runs.
+ * Formats 1 to 3 (segments, or one kernel and a parameter block) are not
+ * read any more.
  *
  * The data block at DATA_BASE (the io buffer) is laid out as
- * src/vendors/risc_v_npu/spec/layout.py DataLayout says: the 64-byte
- * parameter block at 0 (rv_npu_rt.h kParam*, written by execute.cpp before
- * every segment run), A tiles at 64, C planes at <c_base> (<c_bytes>: every K
- * plane, which reduceOutput sums into the M x N output), the staged B block of
- * the running segment (column tiles [ni_lo, ni_hi)) at <b_base>. Nothing is
- * relocated: the kernel reads the parameter block and adds its offsets to
- * DATA_BASE itself.
+ * src/vendors/risc_v_npu/spec/layout.py DataLayout says: A tiles at 0, C
+ * planes at <c_base> (<c_bytes>: every K plane, which reduceOutput sums into
+ * the M x N output), the task's whole B (<b_bytes> from <weight_offset> in
+ * weights.bin) at <b_base>. Nothing is relocated: each kernel has its task's
+ * offsets built in and adds them to DATA_BASE itself.
  */
 #include "rv_npu_rt.h"
 
@@ -44,40 +45,61 @@ constexpr uint32_t kSlotAlign = 64;
 
 uint32_t alignUp(uint32_t v, uint32_t to) { return (v + to - 1) / to * to; }
 
-bool parse(const std::string &dir, std::vector<Program> &programs, Kernel &kernel,
-           int32_t limits[3], std::string &error) {
+bool parse(const std::string &dir, std::vector<Program> &programs,
+           std::vector<Kernel> &kernels, int32_t limits[3], std::string &error) {
   std::ifstream in(dir + "/rv_programs.txt");
   if (!in) {
     error = "cannot read " + dir + "/rv_programs.txt";
     return false;
   }
   std::string tag;
-  int version = 0, count = 0;
+  int version = 0, kernelCount = 0, count = 0;
   in >> tag >> version;
   if (!in || tag != "rv-programs") {
     error = "rv_programs.txt: unknown format";
     return false;
   }
-  if (version != 2) {
+  if (version != 4) {
     error = "rv_programs.txt: format " + std::to_string(version) +
-            " is not supported (this librv_npu_rt reads format 2, one parameterized kernel); "
-            "export the model again";
+            " is not supported (this librv_npu_rt reads format 4: one kernel per GEMM shape, "
+            "no parameter block, the whole B per task); export the model again";
     return false;
   }
-  in >> limits[0] >> limits[1] >> limits[2] >> kernel.binBytes >> kernel.memBytes >> count;
-  // A package without risc_v_npu tasks has no kernel (bin_bytes 0); every other has one.
-  if (!in || count < 0 || (count > 0 && kernel.binBytes == 0) || kernel.memBytes < kernel.binBytes) {
+  in >> limits[0] >> limits[1] >> limits[2] >> kernelCount >> count;
+  if (!in || kernelCount < 0 || count < 0 || (count > 0 && kernelCount == 0)) {
     error = "rv_programs.txt: bad header";
     return false;
   }
+  kernels.assign(kernelCount, Kernel{});
+  uint32_t next = 0, slot = 0;
+  for (int i = 0; i < kernelCount; ++i) {
+    int index = 0;
+    Kernel &k = kernels[i];
+    in >> tag >> index >> k.offset >> k.binBytes >> k.memBytes;
+    if (!in || tag != "kernel" || index != i) {
+      error = "rv_programs.txt: kernels out of order";
+      return false;
+    }
+    if (k.offset != next || k.binBytes == 0 || k.binBytes % 8 || k.memBytes < k.binBytes) {
+      error = "rv_programs.txt: kernel " + std::to_string(i) + " has a bad record";
+      return false;
+    }
+    next += k.binBytes;
+    k.slot = slot;
+    slot += alignUp(k.memBytes, kSlotAlign);
+  }
   programs.assign(count, Program{});
   for (int i = 0; i < count; ++i) {
-    int id = 0, segments = 0;
+    int id = 0;
     Program &p = programs[i];
-    in >> tag >> id >> p.m >> p.n >> p.k >> p.tm >> p.tn >> p.tk >> p.aBytes >> p.cBase >>
-        p.cBytes >> p.bBase >> segments;
+    in >> tag >> id >> p.kernel >> p.m >> p.n >> p.k >> p.tm >> p.tn >> p.tk >> p.aBytes >>
+        p.cBase >> p.cBytes >> p.bBase >> p.weightOffset >> p.bBytes;
     if (!in || tag != "task" || id != i) {
       error = "rv_programs.txt: tasks out of order";
+      return false;
+    }
+    if (p.kernel < 0 || p.kernel >= kernelCount) {
+      error = "rv_programs.txt: task " + std::to_string(i) + " names no kernel";
       return false;
     }
     if (std::min({p.m, p.n, p.k, p.tm, p.tn, p.tk}) < 1 || p.tm > p.m || p.tn > p.n ||
@@ -85,40 +107,32 @@ bool parse(const std::string &dir, std::vector<Program> &programs, Kernel &kerne
       error = "rv_programs.txt: task " + std::to_string(i) + " has a bad shape";
       return false;
     }
-    if (static_cast<int64_t>(p.cBase) < static_cast<int64_t>(kParamBytes) + p.aBytes ||
-        static_cast<int64_t>(p.bBase) < static_cast<int64_t>(p.cBase) + p.cBytes || segments < 1) {
+    if (static_cast<int64_t>(p.cBase) < static_cast<int64_t>(p.aBytes) ||
+        static_cast<int64_t>(p.bBase) < static_cast<int64_t>(p.cBase) + p.cBytes) {
       error = "rv_programs.txt: task " + std::to_string(i) + " has an overlapping data layout";
       return false;
     }
-    const int32_t nt = ceilDiv(p.n, p.tn), panel = bPanel(p);
-    for (int s = 0; s < segments; ++s) {
-      Segment g{};
-      in >> tag >> g.niLo >> g.niHi >> g.weightOffset >> g.bBytes;
-      if (!in || tag != "seg") {
-        error = "rv_programs.txt: bad segment";
-        return false;
-      }
-      if (g.niLo < 0 || g.niHi <= g.niLo || g.niHi > nt ||
-          static_cast<int64_t>(g.bBytes) != static_cast<int64_t>(g.niHi - g.niLo) * panel) {
-        error = "rv_programs.txt: task " + std::to_string(i) + " has a bad segment record";
-        return false;
-      }
-      p.segments.push_back(g);
+    if (p.weightOffset < 0 ||
+        static_cast<int64_t>(p.bBytes) != static_cast<int64_t>(ceilDiv(p.n, p.tn)) * bPanel(p)) {
+      error = "rv_programs.txt: task " + std::to_string(i) + " has a bad B record";
+      return false;
     }
   }
   return true;
 }
 
-void sizes(const std::vector<Program> &programs, const Kernel &kernel, uint32_t out[2]) {
-  uint32_t io = kParamBytes;
+void sizes(const std::vector<Program> &programs, const std::vector<Kernel> &kernels,
+           uint32_t out[2]) {
+  uint32_t io = 8, code = 8;
   for (const Program &p : programs) {
-    io = std::max<uint32_t>(io, kParamBytes + p.aBytes);
+    io = std::max<uint32_t>(io, p.aBytes);
     io = std::max<uint32_t>(io, p.cBase + p.cBytes);
-    for (const Segment &g : p.segments)
-      io = std::max<uint32_t>(io, p.bBase + g.bBytes);
+    io = std::max<uint32_t>(io, p.bBase + p.bBytes);
   }
+  for (const Kernel &k : kernels)
+    code = std::max<uint32_t>(code, k.slot + alignUp(k.memBytes, kSlotAlign));
   out[0] = io;
-  out[1] = std::max<uint32_t>(8, alignUp(kernel.memBytes, kSlotAlign));
+  out[1] = code;
 }
 
 bool inWindow(const rv_npu_rt_buffer &b) {
@@ -127,9 +141,9 @@ bool inWindow(const rv_npu_rt_buffer &b) {
 
 } // namespace
 
-bool readTable(const std::string &dir, std::vector<Program> &programs, Kernel &kernel,
-               int32_t limits[3], std::string &error) {
-  return parse(dir, programs, kernel, limits, error);
+bool readTable(const std::string &dir, std::vector<Program> &programs,
+               std::vector<Kernel> &kernels, int32_t limits[3], std::string &error) {
+  return parse(dir, programs, kernels, limits, error);
 }
 
 } // namespace rv_npu_rt
@@ -138,11 +152,11 @@ using namespace rv_npu_rt;
 
 extern "C" int rv_npu_rt_requirements(const char *package_dir, uint32_t out[2]) {
   std::vector<Program> programs;
-  Kernel kernel;
+  std::vector<Kernel> kernels;
   int32_t limits[3];
-  if (!readTable(package_dir, programs, kernel, limits, rt.message))
+  if (!readTable(package_dir, programs, kernels, limits, rt.message))
     return -1;
-  sizes(programs, kernel, out);
+  sizes(programs, kernels, out);
   return 0;
 }
 
@@ -155,10 +169,10 @@ extern "C" int rv_npu_rt_load(const char *package_dir, const rv_npu_rt_platform 
   }
   std::string dir = package_dir;
   int32_t limits[3];
-  if (!parse(dir, rt.programs, rt.kernel, limits, rt.message))
+  if (!parse(dir, rt.programs, rt.kernels, limits, rt.message))
     return -1;
   uint32_t need[2];
-  sizes(rt.programs, rt.kernel, need);
+  sizes(rt.programs, rt.kernels, need);
 
   if (!checkOverlay(platform->mmio, rt.message))
     return -1;
@@ -166,7 +180,9 @@ extern "C" int rv_npu_rt_load(const char *package_dir, const rv_npu_rt_platform 
   rt.io = platform->io;
   rt.code = platform->code;
   if (rt.io.size < need[0] || rt.code.size < need[1]) {
-    rt.message = "platform buffers are smaller than rv_npu_rt_requirements";
+    rt.message = "platform buffers are smaller than rv_npu_rt_requirements (io " +
+                 std::to_string(rt.io.size) + " < " + std::to_string(need[0]) + " or code " +
+                 std::to_string(rt.code.size) + " < " + std::to_string(need[1]) + " bytes)";
     return -1;
   }
   if (!inWindow(rt.io) || !inWindow(rt.code)) {
@@ -178,17 +194,18 @@ extern "C" int rv_npu_rt_load(const char *package_dir, const rv_npu_rt_platform 
     return -1;
   }
 
-  /* The kernel into its one slot at offset 0; the rest of the slot (.bss,
-   * stack) zeroed. */
+  /* Each kernel into its slot; the rest of the slot (.bss, stack) zeroed. */
+  uint32_t binTotal = rt.kernels.empty() ? 0 : rt.kernels.back().offset + rt.kernels.back().binBytes;
   std::ifstream bin(dir + "/rv_programs.bin", std::ios::binary);
-  std::vector<char> image(rt.kernel.binBytes);
-  if (!bin.read(image.data(), static_cast<std::streamsize>(rt.kernel.binBytes))) {
+  std::vector<char> images(binTotal);
+  if (!bin.read(images.data(), static_cast<std::streamsize>(binTotal))) {
     rt.message = "cannot read rv_programs.bin";
     return -1;
   }
   uint8_t *code = static_cast<uint8_t *>(rt.code.virt);
   std::memset(code, 0, need[1]);
-  std::memcpy(code, image.data(), rt.kernel.binBytes);
+  for (const Kernel &k : rt.kernels)
+    std::memcpy(code + k.slot, images.data() + k.offset, k.binBytes);
 
   /* weights.bin, mapped read-only; pages load on demand. */
   std::string path = dir + "/weights.bin";
@@ -210,12 +227,10 @@ extern "C" int rv_npu_rt_load(const char *package_dir, const rv_npu_rt_platform 
   }
   rt.weights = static_cast<const uint8_t *>(mapped);
   for (const Program &p : rt.programs)
-    for (const Segment &g : p.segments)
-      if (static_cast<uint64_t>(g.weightOffset) + static_cast<uint64_t>(g.bBytes) > rt.weightBytes ||
-          g.weightOffset < 0) {
-        rt.message = "rv_programs.txt: a segment's weights lie outside weights.bin";
-        return -1;
-      }
+    if (static_cast<uint64_t>(p.weightOffset) + static_cast<uint64_t>(p.bBytes) > rt.weightBytes) {
+      rt.message = "rv_programs.txt: a task's weights lie outside weights.bin";
+      return -1;
+    }
   return 0;
 }
 

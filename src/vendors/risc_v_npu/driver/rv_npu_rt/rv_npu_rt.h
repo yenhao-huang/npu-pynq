@@ -2,10 +2,8 @@
  *
  * The runtime's __delegate__ dispatcher calls rv_npu_rt_execute(index, buffers)
  * for every delegate id that belongs to risc_v_npu. The library packs the INT8
- * input into A tiles, and for each of that program's segments stages the
- * segment's B block, writes the 64-byte parameter block that describes the
- * GEMM and the segment, starts the package's one RISC-V kernel on CVA6 and
- * waits for it; then
+ * input into A tiles, stages the program's whole B, starts the program's
+ * RISC-V kernel on CVA6 once and waits for it; then
  * it unpacks the INT32 partial planes (one per K chunk) into the output,
  * summing them: the output is the M x N product, the delegated subgraph's
  * result, as libnpu_rt's.
@@ -13,19 +11,22 @@
  * Modelled on src/vendors/npu_pynq/driver/npu_rt (libnpu_rt); the C interface
  * keeps its shape with the prefix rv_npu_rt_. Differences:
  *
- *   - the package holds one flat position-independent RV32IMC kernel, not ISA
- *     words, and it is never patched: before every segment run the driver
- *     writes the parameter block (shape, tiling, segment and data-block
- *     offsets) at DATA_BASE + 0 and the kernel reads it, so the staged B
- *     block sits inside the data block (io) at the program's b_base instead
- *     of in a separate stage buffer. The platform therefore has two buffers,
- *     io and code, not three;
+ *   - the package holds flat position-independent RV32IMC kernels, one per
+ *     GEMM shape (issue #219), not ISA words, and they are never patched:
+ *     each has its program's tiling and data-block offsets built in and adds
+ *     them to DATA_BASE, so the staged B sits inside the data block (io) at
+ *     the program's b_base instead of in a separate stage buffer. The
+ *     platform therefore has two buffers, io and code, not three; every
+ *     kernel gets its own slot in code, filled once at load;
+ *   - no segments and no parameter block (issue #219): every program stages
+ *     its whole B and runs its kernel once, so io holds the largest
+ *     program's A, C and B together;
  *   - PYNQ only. There is no SIM backend: npu_pynq's SIM is a model of the
  *     64-bit ISA and cannot run RISC-V. rv_npu_rt_load(dir, NULL) fails.
  *   - rv_npu_rt_load checks that the overlay reports the CVA6 scalar core
  *     (capability bit 7, RISCV_SCALAR_CORE in spec/abi.py).
  *
- * The package format (rv_programs.bin / rv_programs.txt) is described in
+ * The package format (rv_programs.bin / rv_programs.txt, format 4) is described in
  * src/vendors/risc_v_npu/README.md and in load.cpp.
  */
 #ifndef RV_NPU_RT_H
@@ -45,15 +46,15 @@ typedef struct {
 
 typedef struct {
   volatile uint32_t *mmio;  /* the accelerator's CSR window (AXI-Lite) */
-  rv_npu_rt_buffer io;      /* parameter block, A tiles, C planes, staged B block (uncached) */
-  rv_npu_rt_buffer code;    /* the RISC-V kernel with room for its .bss and stack */
+  rv_npu_rt_buffer io;      /* A tiles, C planes, staged B (uncached) */
+  rv_npu_rt_buffer code;    /* the RISC-V kernels, each with room for its .bss and stack */
 } rv_npu_rt_platform;
 
 /* Bytes the package needs in io and code. 0 on success. */
 int rv_npu_rt_requirements(const char *package_dir, uint32_t sizes[2]);
 
 /* Read rv_programs.txt / rv_programs.bin, map weights.bin, check the overlay,
- * copy the kernel into code. platform == NULL is refused (no SIM backend).
+ * copy the kernels into code. platform == NULL is refused (no SIM backend).
  * 0 on success; see rv_npu_rt_error(). */
 int rv_npu_rt_load(const char *package_dir, const rv_npu_rt_platform *platform);
 
@@ -76,11 +77,11 @@ void rv_npu_rt_profile(int enable, int64_t event_capacity);
 int64_t rv_npu_rt_program_count(void);
 
 /* Per program `index`, RV_NPU_RT_PHASE_FIELDS values, in order (as npu_rt):
- *   m, n, k, segments, calls, call_ns_min, call_ns_max,
+ *   m, n, k, calls, call_ns_min, call_ns_max,
  *   prepare_activation_ns, prepare_weights_ns, npu_run_ns, reduce_output_ns,
  *   npu_run_cycles, polls, jobs,
  *   prepare_activation_bytes, prepare_weights_bytes, reduce_output_bytes */
-#define RV_NPU_RT_PHASE_FIELDS 17
+#define RV_NPU_RT_PHASE_FIELDS 16
 int rv_npu_rt_phase_stats(int64_t index, int64_t out[RV_NPU_RT_PHASE_FIELDS]);
 
 /* Timeline events: program index, phase (0 prepare_activation,
@@ -99,53 +100,21 @@ void rv_npu_rt_close(void);
 
 namespace rv_npu_rt {
 
-/* The parameter block at DATA_BASE + 0: 16 little-endian int32 words, word i
- * at byte 4 * i. Mirrors src/vendors/risc_v_npu/spec/layout.py (PARAM_BYTES
- * and the word indices), the single source of truth, which the compiler's
- * generated mmio.h also carries as RVNPU_PARAM_BYTES and
- * RVNPU_PARAM_<NAME> (byte offsets). That header is not included here: the board builds this library from driver/
- * and spec/ only. A test keeps the numbers in step. */
-constexpr uint32_t kParamBytes = 64;   /* A tiles start here (DataLayout.a_base) */
-enum ParamWord : uint32_t {
-  PARAM_M = 0,
-  PARAM_N = 1,
-  PARAM_K = 2,
-  PARAM_TM = 3,
-  PARAM_TN = 4,
-  PARAM_TK = 5,
-  PARAM_MT = 6,
-  PARAM_KT = 7,
-  PARAM_NT = 8,
-  PARAM_NI_LO = 9,
-  PARAM_NI_HI = 10,
-  PARAM_A_BASE = 11,
-  PARAM_C_BASE = 12,
-  PARAM_B_BASE = 13,
-  PARAM_B_PANEL = 14,
-  PARAM_C_PLANE = 15,
-  PARAM_WORDS = 16
-};
-static_assert(PARAM_WORDS * 4 == kParamBytes, "the parameter block is 16 words");
-
-struct Segment {
-  int32_t niLo, niHi;      /* column tiles [niLo, niHi) */
-  int64_t weightOffset;    /* in weights.bin */
-  int32_t bBytes;          /* (niHi - niLo) * b_panel */
-};
-
 struct Program {
+  int32_t kernel;          /* index into State::kernels */
   int32_t m, n, k, tm, tn, tk, aBytes, cBase, cBytes, bBase;
-  std::vector<Segment> segments;
+  int64_t weightOffset;    /* the whole B, in weights.bin */
+  int32_t bBytes;          /* ceil(n / tn) * b_panel */
 };
 
-/* The package's one kernel: its image in rv_programs.bin, and its footprint
- * from the load address at run time (image, .bss, stack). It sits at offset 0
- * of the code buffer. */
+/* One kernel: its image in rv_programs.bin (offset, binBytes), its footprint
+ * from the load address at run time (image, .bss, stack), and its slot in the
+ * code buffer (slot bytes from the start, align(memBytes, 64) long). */
 struct Kernel {
-  uint32_t binBytes = 0, memBytes = 0;
+  uint32_t offset = 0, binBytes = 0, memBytes = 0, slot = 0;
 };
 
-/* spec/layout.py GemmPlan, the parts the parameter block needs. */
+/* spec/layout.py GemmPlan, the parts load.cpp and execute.cpp need. */
 inline int32_t align8(int32_t v) { return (v + 7) & ~7; }
 inline int32_t ceilDiv(int32_t a, int32_t b) { return (a + b - 1) / b; }
 /* GemmPlan.b_panel: one column tile of B, all K chunks. */
@@ -183,7 +152,7 @@ struct State {
   const uint8_t *weights = nullptr;  /* weights.bin, mapped */
   size_t weightBytes = 0;
   std::vector<Program> programs;
-  Kernel kernel;
+  std::vector<Kernel> kernels;
   int64_t calls = 0, jobs = 0, cycles = 0, macs = 0, polls = 0;
   int32_t error = 0, errorProgram = -1;
   int64_t timeoutNs = 10000000000;
@@ -198,12 +167,12 @@ struct State {
 extern State rt;
 
 /* load.cpp */
-bool readTable(const std::string &dir, std::vector<Program> &programs, Kernel &kernel,
+bool readTable(const std::string &dir, std::vector<Program> &programs, std::vector<Kernel> &kernels,
                int32_t limits[3], std::string &error);
 /* pynq.cpp */
 bool checkOverlay(volatile uint32_t *mmio, std::string &error);
-/* Run the kernel once; the parameter block must already be in io. */
-int32_t pynqRun();
+/* Run program p's kernel once; A and B must already be in io. */
+int32_t pynqRun(const Program &p);
 /* profile.cpp */
 int64_t nowNs();
 void recordEvent(int64_t index, int64_t phase, int64_t begin, int64_t end);

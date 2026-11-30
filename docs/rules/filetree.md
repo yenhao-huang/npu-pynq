@@ -76,8 +76,8 @@ npu_repo_in_pynq/
 |   |       |-- spec/            abi.py (CSR map + capability bit 7, MMIO job registers, address map),
 |   |       |                    layout.py, quant.py, board.py
 |   |       `-- driver/          board side; follows spec/
-|   |           |-- rv_npu_rt/   librv_npu_rt (C++): loads the RISC-V kernel, writes its parameter
-|   |           |                block per segment run, sums the K chunks into the
+|   |           |-- rv_npu_rt/   librv_npu_rt (C++): loads the RISC-V kernels, stages each task's
+|   |           |                whole B, runs the task's kernel, sums the K chunks into the
 |   |           |                delegate's M x N result, PYNQ backend only
 |   |           `-- overlay/     manifest and verification of the CVA6 overlay
 |   |-- export/                  host-side model -> package; never runs on the board
@@ -108,6 +108,9 @@ npu_repo_in_pynq/
 |   |       |                    interchange, then bufferize, loops, LLVM dialect; codegen/ (LLVM,
 |   |       |                    per target): LLVM IR, vectorize hints, opt, llc, link model.so;
 |   |       |                    profiling/: the --profile-kernels probes
+|   |       |-- dialect/pynqo/   the pynqo dialect (PynqoOps.td, ODS): pynqo.gemm, one matrix-core
+|   |       |                    job; shared by the delegates, knows no device; library
+|   |       |                    PynqoDialect, linked by pynqo-backend only
 |   |       `-- delegates/       one folder per device: all of its compile-time code, never shipped
 |   |           |                to the board, in the same shape: allow_op.h (the claim rule,
 |   |           |                header-only, upstream MLIR only; the middle end includes it),
@@ -117,9 +120,10 @@ npu_repo_in_pynq/
 |   |           |                (Encode, programs.*); NpuCodegen, linked by pynqo-backend only
 |   |           `-- risc_v_npu/  C++ (LLVM 22), a copy of npu/'s claim rule and layout: spec/
 |   |                            (layout, Pack, mmio.h, which gen_mmio_header.py writes from
-|   |                            vendors/risc_v_npu/spec/), mlir/ (LowerToRiscv), codegen/
-|   |                            (rv_codegen: RV32IMC binary; crt0.S and link.ld, linked into the
-|   |                            generated kernel), package/ (planProgram, rv_programs.*);
+|   |                            vendors/risc_v_npu/spec/), mlir/ (one kernel per GEMM shape:
+|   |                            subgraph, tiling, pipeline, linalg_to_pynqo, pynqo_to_llvm),
+|   |                            codegen/ (rv_codegen: RV32IMC binaries; crt0.S and link.ld,
+|   |                            linked into each kernel), package/ (planProgram, rv_programs.*);
 |   |                            RvNpuCodegen, linked by pynqo-backend only
 |   |-- deploy/                  deploy.sh (send to the board, or ARCHIVE= a release archive),
 |   |                            resnet18_assets.py and its pins
@@ -292,8 +296,12 @@ compile-time code: the claim rule (`allow_op.h`), the delegate's entry point
 (`compile.cpp`), the hardware facts it ports from its vendor (`spec/`:
 tiling and memory layout, weight packing, ISA words or the MMIO map), the
 lowering (`mlir/`, `codegen/`) and the files it writes into the package
-(`package/`). It defines no MLIR dialect: the delegate reads each claimed
-`linalg.matmul` directly. The middle end stays device-agnostic: it includes
+(`package/`). A delegate defines no dialect of its own. The one project
+dialect, `backend/dialect/pynqo/` (`pynqo.gemm`, one matrix-core job), sits
+below the delegates, knows no device and is linked by `pynqo-backend` only;
+risc_v_npu lowers each tiled `linalg.matmul` to it
+(`convert-linalg-to-pynqo`) and then to LLVM (`convert-pynqo-to-llvm`), while
+npu reads each claimed `linalg.matmul` directly. The middle end stays device-agnostic: it includes
 only the claim rule, and tiling and layout stay with the delegate. It is C++
 against LLVM 22, never shipped to the board, and may read its vendor's
 `spec/` but never its `driver/`. `allow_op.h` is header-only and includes
@@ -306,8 +314,10 @@ linked by `pynqo-backend` only) packs a claimed contraction's weights as B
 tiles and encodes its ISA program; its C++ encoder is a port of
 `src/vendors/npu_pynq/spec/isa.py` and `layout.py`.
 `backend/delegates/risc_v_npu/` mirrors it with its own copy of the claim
-rule and `RvNpuCodegen` (`mlir/` LowerToRiscv, `codegen/` with `crt0.S` and
-`link.ld` for the generated kernel, `package/` the RISC-V programs); its
+rule and `RvNpuCodegen` (`mlir/` one kernel per GEMM shape: the claimed
+subgraph, its tiling, bufferization, `linalg_to_pynqo` and `pynqo_to_llvm`;
+`codegen/` with `crt0.S` and `link.ld` for the generated kernels, `package/`
+the RISC-V programs); its
 `spec/gen_mmio_header.py` writes `spec/mmio.h` from
 `src/vendors/risc_v_npu/spec/abi.py` and `layout.py`.
 

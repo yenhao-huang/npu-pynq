@@ -11,7 +11,6 @@ namespace backend {
 
 struct NpuOptions {
   int64_t rows = 16, columns = 16, maxK = 256;
-  int64_t segmentBytes = 4 << 20;
 };
 
 std::unique_ptr<Delegate> createNpuDelegate(const NpuOptions &options);

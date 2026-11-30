@@ -13,7 +13,6 @@ namespace backend {
 struct RiscvNpuOptions {
   // The matrix core: the same as npu's (one array, two scalar cores).
   int64_t rows = 16, columns = 16, maxK = 256;
-  int64_t segmentBytes = 4 << 20;
   std::string llvmBin = "/usr/lib/llvm-22/bin";  // ld.lld
   bool keepIr = false;  // keep <out>/risc_v_npu/*.ll, .o, .ld, .elf
 };
