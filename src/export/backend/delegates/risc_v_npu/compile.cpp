@@ -2,12 +2,16 @@
 //
 //   compile(ir/delegates/risc_v_npu.mlir), one @risc_v_npu_<id> function per
 //   delegate id, in id order (the device's program index):
-//     check         one argument (the activation), one claimable
-//                   linalg.matmul on it, its result returned; M, K, N, the
-//                   constant weight and tk = min(K, MAX_K) are read off that
-//                   matmul (the NPU runs K in chunks of tk; librv_npu_rt sums
-//                   them into the M x N result)
-//     Pack          its weight as B tiles, into the arena
+//     check         one claimable linalg.matmul, its result returned, in
+//                   one of the claim rule's two forms: one argument (the
+//                   activation) and a constant B, or two arguments, A and B,
+//                   both known at run time; M, K, N and tk = min(K, MAX_K)
+//                   are read off that matmul (the NPU runs K in chunks of
+//                   tk; librv_npu_rt sums them into the M x N result)
+//     Pack          the weight form's B as B tiles, into the arena; the
+//                   dynamic form's B is packed by librv_npu_rt at every
+//                   call, from the input buffer (A, then B), into the same
+//                   layout, at the data block's bBase
 //     planProgram   its data block (spec/layout.py); no segments: the
 //                   driver stages the whole B and runs the task once
 //     its kernel    one per GemmPlan (issue #219): tasks of the same shape
@@ -24,7 +28,7 @@
 //                   conversions to the LLVM dialect
 //       then rv_codegen: RV32IMC, linked with crt0.S and link.ld, flattened
 //     (--keep-ir writes <out>/risc_v_npu/kernel<i>.<n>-<stage>.mlir after each)
-//   then rv_programs.bin / rv_programs.txt / rv_programs.json (format 4)
+//   then rv_programs.bin / rv_programs.txt / rv_programs.json (format 5)
 //
 // Modelled on delegates/npu/compile.cpp. The device code (this folder)
 // never includes the back end; this file is the only place the two meet.
@@ -66,32 +70,38 @@ constexpr int kLayoutBTiles = 1;
 // Written by the middle end (middle-end/linalg/transforms/Passes.h).
 constexpr llvm::StringLiteral kDelegateIdAttr = "pynqo.delegate_id";
 
-// One claimed matmul, as the device runs it: lhs [m, k] @ weight [k, n] ->
-// [m, n], K in chunks of tk.
+// One claimed matmul, as the device runs it: lhs [m, k] @ B [k, n] ->
+// [m, n], K in chunks of tk. `weight` is B in the weight form, null in the
+// dynamic form.
 struct Gemm {
   linalg::MatmulOp matmul;
   arith::ConstantOp weight;
   int64_t m, k, n, tk;
 };
 
-// The subgraph the device runs: %y = linalg.matmul(%arg0, constant) into a
-// zero accumulator, returned. The activation is the delegate's only input.
-// rvnpu::isClaimable checks static 2-D INT8 operands and a static 2-D INT32
-// accumulator; the shapes must also agree, and tk be positive.
+// The subgraph the device runs, returned: in the weight form
+// %y = linalg.matmul(%arg0, constant), in the dynamic form
+// %y = linalg.matmul(%arg0, %arg1), into a zero accumulator.
+// rvnpu::isClaimableWeight / isClaimableDynamic check static 2-D INT8
+// operands and a static 2-D INT32 accumulator; the shapes must also agree,
+// and tk be positive.
 FailureOr<Gemm> subgraph(func::FuncOp fn, int64_t maxK) {
   SmallVector<linalg::MatmulOp> matmuls;
   fn.walk([&](linalg::MatmulOp op) { matmuls.push_back(op); });
-  if (fn.isExternal() || fn.getNumArguments() != 1 || matmuls.size() != 1 ||
-      !rvnpu::isClaimable(matmuls.front())) {
-    fn.emitError("a risc_v_npu function must take one activation and hold one claimable "
-                 "linalg.matmul");
+  bool weight = matmuls.size() == 1 && rvnpu::isClaimableWeight(matmuls.front());
+  bool dynamic = matmuls.size() == 1 && rvnpu::isClaimableDynamic(matmuls.front());
+  if (fn.isExternal() || (!weight && !dynamic) ||
+      fn.getNumArguments() != (dynamic ? 2u : 1u)) {
+    fn.emitError("a risc_v_npu function must hold one claimable linalg.matmul and take its "
+                 "activation, or A and B for a dynamic right operand");
     return failure();
   }
   linalg::MatmulOp matmul = matmuls.front();
   Operation *ret = fn.front().getTerminator();
-  if (matmul.getInputs()[0] != fn.getArgument(0) || ret->getNumOperands() != 1 ||
+  if (matmul.getInputs()[0] != fn.getArgument(0) ||
+      (dynamic && matmul.getInputs()[1] != fn.getArgument(1)) || ret->getNumOperands() != 1 ||
       ret->getOperand(0) != matmul->getResult(0)) {
-    fn.emitError("a risc_v_npu function must return the matmul of its argument");
+    fn.emitError("a risc_v_npu function must return the matmul of its arguments");
     return failure();
   }
   auto lhs = cast<RankedTensorType>(matmul.getInputs()[0].getType());
@@ -189,18 +199,23 @@ public:
       auto gemm = subgraph(fn, options.maxK);
       if (failed(gemm))
         return failure();
-      auto data = constantBytes(gemm->weight.getValue());
-      if (failed(data)) {
-        gemm->matmul.emitError("risc_v_npu weight is not a dense constant");
-        return failure();
+      // The weight form's B sits in weights.bin at `offset`; the dynamic
+      // form's is packed by librv_npu_rt at every call (offset 0).
+      int64_t offset = 0;
+      if (gemm->weight) {
+        auto data = constantBytes(gemm->weight.getValue());
+        if (failed(data)) {
+          gemm->matmul.emitError("risc_v_npu weight is not a dense constant");
+          return failure();
+        }
+        // The B layout depends only on (k, n, tk): pack with m = 1 once.
+        rvnpu::GemmPlan layout = rvnpu::GemmPlan::make(1, gemm->n, gemm->k, limits, gemm->tk);
+        std::vector<int8_t> tiles =
+            rvnpu::packB(layout, reinterpret_cast<const int8_t *>(data->data()));
+        offset = arena.add(
+            gemm->weight.getValue().getAsOpaquePointer(), kLayoutBTiles,
+            llvm::ArrayRef<char>(reinterpret_cast<const char *>(tiles.data()), tiles.size()));
       }
-      // The B layout depends only on (k, n, tk): pack with m = 1 once.
-      rvnpu::GemmPlan layout = rvnpu::GemmPlan::make(1, gemm->n, gemm->k, limits, gemm->tk);
-      std::vector<int8_t> tiles =
-          rvnpu::packB(layout, reinterpret_cast<const int8_t *>(data->data()));
-      int64_t offset = arena.add(
-          gemm->weight.getValue().getAsOpaquePointer(), kLayoutBTiles,
-          llvm::ArrayRef<char>(reinterpret_cast<const char *>(tiles.data()), tiles.size()));
       rvnpu::GemmPlan plan =
           rvnpu::GemmPlan::make(gemm->m, gemm->n, gemm->k, limits, gemm->tk);
       int64_t index = static_cast<int64_t>(programs.size());
@@ -208,6 +223,7 @@ public:
       auto key = std::make_tuple(plan.m, plan.n, plan.k, plan.tm, plan.tn, plan.tk);
       auto [found, isNew] = byShape.try_emplace(key, static_cast<int64_t>(kernels.size()));
       program.kernel = found->second;
+      program.bSource = gemm->weight ? rvnpu::BSource::Weights : rvnpu::BSource::Input;
       if (isNew) {
         std::string name = "kernel" + std::to_string(program.kernel);
         auto code = buildKernel(gemm->matmul, program, limits, work, name, options.keepIr);

@@ -3,7 +3,9 @@
 Values lie in [-qmax, qmax] unless qmin is given. ``ops`` names the layers a
 scheme rewrites, framework independent: linear, conv2d, embedding.
 ``calibrated_ops``, a subset of ``ops``, names those whose input is quantized
-with a static scale, which calibration measures."""
+with a static scale, which calibration measures. ``activation_ops`` names
+operations without a weight whose operands are quantized: ``attention``
+(fx/attention.py), its Q·Kᵀ and P·V as INT8 GEMMs of two activations."""
 
 EPS = 1e-8   # smallest scale denominator, before dividing by qmax
 
@@ -24,4 +26,11 @@ W4A8 = dict(name='w4a8', weight_bits=4, weight_qmax=7, weight_qmin=-8, weight_gr
             activation_granularity='per_token', symmetric=True, rounding='half_even', eps=EPS,
             calibrated_ops=())   # dynamic activations: nothing to calibrate
 
-SCHEMES = {s['name']: s for s in (W8A8, W4A8)}
+# W8A8 plus attention: W8A8's layers, and attention's Q·Kᵀ and P·V as INT8 x
+# INT8 -> INT32 GEMMs of two activations (the delegates' dynamic form, #228).
+# Q, K and V get static per-tensor scales per layer, fixed by calibration (the
+# largest |value| seen); P, a softmax row in [0, 1], the fixed scale 1/127. On
+# SmolLM2 (float, 20 held-out C4 documents) that costs +0.0125 mean NLL.
+W8A8_ATTN = dict(W8A8, name='w8a8_attn', activation_ops=('attention',))
+
+SCHEMES = {s['name']: s for s in (W8A8, W4A8, W8A8_ATTN)}

@@ -365,37 +365,38 @@ Job = tuple[int, int, int, int, int, int]   # (m, n, k, a, b, c); a, b, c are re
 
 
 def npu_jobs(package: Path) -> list[list[Job]]:
-    """Per task, the jobs of its npu ISA program (``programs.txt`` format 2, no segments).
+    """Per task, the jobs of its npu ISA program (``programs.txt`` format 3, no segments).
 
     A is at the start of npu's data block and ADDR_B within the task's whole
     B; C is taken relative to the task's ``c_base``.
     """
     words = isa.unpack((package / 'programs.bin').read_bytes())
     lines = [line.split() for line in (package / 'programs.txt').read_text().split('\n') if line.strip()]
-    assert lines[0][:2] == ['npu-programs', '2'], lines[0]
+    assert lines[0][:2] == ['npu-programs', '3'], lines[0]
     tasks = []
     for f in lines[1:]:
         # task <id> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
-        #      <word_offset> <length> <weight_offset> <b_bytes> <nrel> <rel>...
-        assert f[0] == 'task' and len(f) == 16 + int(f[15]), f   # no seg lines
+        #      <word_offset> <length> <weight_offset> <b_bytes> <b_source> <nrel> <rel>...
+        assert f[0] == 'task' and len(f) == 17 + int(f[16]), f   # no seg lines
         c_base, offset, length = int(f[9]), int(f[11]), int(f[12])
         trace = isa_sim.run(words[offset:offset + length], np.zeros(1 << 24, np.uint8), log_jobs=True)
         tasks.append([(m, n, k, a, b, c - c_base) for m, n, k, a, b, c in trace.jobs_log])
     return tasks
 
 
-#: The numbers of a format-4 kernel and task line, in order (package/programs.cpp writePrograms).
+#: The numbers of a format-5 kernel and task line, in order (package/programs.cpp writePrograms);
+#: the task line then ends with b_source, which read_rv_programs returns apart.
 KERNEL_FIELDS = ('index', 'offset', 'bin_bytes', 'mem_bytes')
 TASK_FIELDS = ('id', 'kernel', 'm', 'n', 'k', 'tm', 'tn', 'tk', 'a_bytes', 'c_base', 'c_bytes', 'b_base',
                'weight_offset', 'b_bytes')
 
 
 def read_rv_programs(package: Path) -> tuple[list[int], list[list[int]], list[list[int]]]:
-    """``rv_programs.txt`` format 4: the header numbers, the kernels (KERNEL_FIELDS) and
-    the tasks (TASK_FIELDS)."""
+    """``rv_programs.txt`` format 5: the header numbers, the kernels (KERNEL_FIELDS) and
+    the tasks (TASK_FIELDS, without the trailing b_source, which must be 0 or 1)."""
     lines = [line.split() for line in (package / 'rv_programs.txt').read_text().split('\n') if line.strip()]
     header = lines[0]
-    assert header[:2] == ['rv-programs', '4'] and len(header) == 7, header
+    assert header[:2] == ['rv-programs', '5'] and len(header) == 7, header
     kernels: list[list[int]] = []
     tasks: list[list[int]] = []
     for f in lines[1:]:
@@ -403,8 +404,8 @@ def read_rv_programs(package: Path) -> tuple[list[int], list[list[int]], list[li
             assert len(f) == 1 + len(KERNEL_FIELDS), f
             kernels.append([int(v) for v in f[1:]])
         else:
-            assert f[0] == 'task' and len(f) == 1 + len(TASK_FIELDS), f   # no seg lines
-            tasks.append([int(v) for v in f[1:]])
+            assert f[0] == 'task' and len(f) == 2 + len(TASK_FIELDS) and f[-1] in ('0', '1'), f   # no seg lines
+            tasks.append([int(v) for v in f[1:-1]])
     rows, columns, max_k, kernel_count, task_count = (int(v) for v in header[2:])
     assert (len(kernels), len(tasks)) == (kernel_count, task_count), header
     return [rows, columns, max_k], kernels, tasks
@@ -468,14 +469,14 @@ class RiscvNpuBackendTests(unittest.TestCase):
             self.assertEqual((d / 'rv' / 'weights.bin').read_bytes(),
                              (d / 'npu' / 'weights.bin').read_bytes())
             table = (d / 'rv' / 'rv_programs.txt').read_text().split('\n')
-            self.assertEqual(table[0], 'rv-programs 4 16 16 256 1 1')
+            self.assertEqual(table[0], 'rv-programs 5 16 16 256 1 1')
             # The driver gets M, N, K and tk; it sums ceil(K / tk) planes.
             self.assertEqual(table[2].split()[:9], ['task', '0', '0', str(m), str(n), str(k), str(min(m, 16)),
                                                     str(min(n, 16)), str(min(k, 256))])
             # rv_programs.json mirrors the table.
             _, kernels, tasks = read_rv_programs(d / 'rv')
             summary = json.loads((d / 'rv' / 'rv_programs.json').read_text())
-            self.assertEqual(summary['format'], 'rv-programs/4')
+            self.assertEqual(summary['format'], 'rv-programs/5')
             for gone in ('segment_bytes', 'param_bytes', 'bin_bytes', 'mem_bytes'):
                 self.assertNotIn(gone, summary)
             for entry, kernel in zip(summary['kernels'], kernels, strict=True):
@@ -483,6 +484,7 @@ class RiscvNpuBackendTests(unittest.TestCase):
             for entry, task in zip(summary['tasks'], tasks, strict=True):
                 self.assertNotIn('segments', entry)
                 self.assertEqual([entry[key] for key in TASK_FIELDS], task)
+                self.assertEqual(entry['b_source'], 'weights')
 
     def test_partial_tiles(self):
         self.check(33, 320, 20)

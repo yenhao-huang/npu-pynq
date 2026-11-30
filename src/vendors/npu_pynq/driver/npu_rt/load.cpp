@@ -1,10 +1,13 @@
 /* Load a package: the program table, the ISA words, and the weights.
  *
- * programs.txt (written by the back end's npu delegate), format 2:
- *   npu-programs 2 <rows> <columns> <max_k> <words> <count>
+ * programs.txt (written by the back end's npu delegate), format 3:
+ *   npu-programs 3 <rows> <columns> <max_k> <words> <count>
  *   task <id> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
- *        <word_offset> <length> <weight_offset> <b_bytes> <nrel> <rel>...
- * one line per task. Format 1 (per-segment `seg` lines) is not read any more.
+ *        <word_offset> <length> <weight_offset> <b_bytes> <b_source> <nrel> <rel>...
+ * one line per task. b_source is 0 (B in weights.bin) or 1 (B in the input
+ * buffer after A, packed by execute.cpp at every call). Format 2 is the same
+ * without b_source (every B in weights.bin) and is still read; format 1
+ * (per-segment `seg` lines) is not.
  *
  * Each task's whole B is staged into the stage buffer before its program
  * runs (weights.bin stays mapped from the page cache), so each ADDR_B word
@@ -51,10 +54,10 @@ bool parse(const std::string &dir, std::vector<Program> &programs, uint32_t &wor
     error = "programs.txt: unknown format";
     return false;
   }
-  if (version != 2) {
+  if (version != 2 && version != 3) {
     error = "programs.txt: format " + std::to_string(version) +
-            " is not supported (this libnpu_rt reads format 2: one program per task over the "
-            "whole B, no segments); export the model again";
+            " is not supported (this libnpu_rt reads formats 2 and 3: one program per task over "
+            "the whole B, no segments); export the model again";
     return false;
   }
   in >> limits[0] >> limits[1] >> limits[2] >> words >> count;
@@ -67,14 +70,18 @@ bool parse(const std::string &dir, std::vector<Program> &programs, uint32_t &wor
     int id = 0, nrel = 0;
     Program &p = programs[i];
     in >> tag >> id >> p.m >> p.n >> p.k >> p.tm >> p.tn >> p.tk >> p.aBytes >> p.cBase >>
-        p.cBytes >> p.wordOffset >> p.length >> p.weightOffset >> p.bBytes >> nrel;
+        p.cBytes >> p.wordOffset >> p.length >> p.weightOffset >> p.bBytes;
+    if (version >= 3)
+      in >> p.bSource;
+    in >> nrel;
     if (!in || tag != "task" || id != i) {
       error = "programs.txt: tasks out of order";
       return false;
     }
     if (std::min({p.m, p.n, p.k, p.tm, p.tn, p.tk}) < 1 || p.wordOffset < 0 || p.length < 1 ||
         static_cast<int64_t>(p.wordOffset) + p.length > static_cast<int64_t>(words) ||
-        p.weightOffset < 0 || p.bBytes < 0 || nrel < 0) {
+        p.weightOffset < 0 || p.bBytes < 0 || nrel < 0 ||
+        (p.bSource != B_WEIGHTS && p.bSource != B_INPUT)) {
       error = "programs.txt: task " + std::to_string(i) + " has a bad record";
       return false;
     }
@@ -199,7 +206,8 @@ extern "C" int npu_rt_load(const char *package_dir, const npu_rt_platform *platf
   }
   rt.weights = static_cast<const uint8_t *>(mapped);
   for (const Program &p : rt.programs)
-    if (static_cast<uint64_t>(p.weightOffset) + static_cast<uint64_t>(p.bBytes) > rt.weightBytes) {
+    if (p.bSource == B_WEIGHTS &&
+        static_cast<uint64_t>(p.weightOffset) + static_cast<uint64_t>(p.bBytes) > rt.weightBytes) {
       rt.message = "programs.txt: a task's weights lie outside weights.bin";
       return -1;
     }

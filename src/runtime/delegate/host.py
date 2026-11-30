@@ -2,10 +2,11 @@
 
 Each delegated subgraph is one ``M x K`` INT8 by ``K x N`` INT8 matmul with an
 ``M x N`` INT32 result (the ``pynqo-package/3`` delegate contract). The device's
-program table gives each program's shape and where its B lives in
-``weights.bin``; B is stored as ``spec/layout.py``'s ``pack_b`` (column-tile
-panels, the same for npu and risc_v_npu), so it is unpacked once and the call
-is a plain numpy matmul. Nothing of the device's own program (ISA words or
+program table gives each program's shape and where its B lives: in
+``weights.bin``, stored as ``spec/layout.py``'s ``pack_b`` (column-tile panels,
+the same for npu and risc_v_npu) and unpacked once, or (b_source 1, the claim
+rule's dynamic form) in the input buffer right after A, a plain ``K x N``
+matrix read at every call. The call is a plain numpy matmul. Nothing of the device's own program (ISA words or
 RISC-V binaries) is run, so a package for any delegate device runs anywhere.
 
 The product wraps modulo 2^32, as the NPU's C planes summed by libnpu_rt and
@@ -23,40 +24,48 @@ from src.vendors.npu_pynq.spec.layout import GemmPlan
 
 from . import DELEGATE_FN, DelegateError
 
-#: Device -> (program table, its header (tag, format), the index of the
-#: shape (m) in a ``task`` line, the index of weight_offset (b_bytes follows
-#: it), the task line's fixed word count). Neither device has segments any
-#: more (issue #219): each task line carries the task's whole B.
-#:   npu:        npu-programs 2 (package/programs.cpp of delegates/npu)
+#: Device -> (program table, its tag, {format: the task line's fixed word
+#: count}, the index of the shape (m) in a ``task`` line, the index of
+#: weight_offset (b_bytes follows it, then b_source in the newer format)).
+#: Neither device has segments any more (issue #219): each task line carries
+#: the task's whole B. The newer format adds b_source (issue #228): 0 B in
+#: weights.bin, 1 B in the input buffer after A.
+#:   npu:        npu-programs 2 / 3 (package/programs.cpp of delegates/npu)
 #:               task <id> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
-#:                    <word_offset> <length> <weight_offset> <b_bytes> <nrel> <rel>...
-#:   risc_v_npu: rv-programs 4 (package/programs.cpp of delegates/risc_v_npu):
+#:                    <word_offset> <length> <weight_offset> <b_bytes> [<b_source>]
+#:                    <nrel> <rel>...
+#:   risc_v_npu: rv-programs 4 / 5 (package/programs.cpp of delegates/risc_v_npu):
 #:               the kernels first, one per GEMM shape, then the tasks
 #:               kernel <index> <offset> <bin_bytes> <mem_bytes>
 #:               task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
-#:                    <b_base> <weight_offset> <b_bytes>
-TABLES = {'npu': ('programs.txt', ('npu-programs', '2'), 2, 13, 16),
-          'risc_v_npu': ('rv_programs.txt', ('rv-programs', '4'), 3, 13, 15)}
+#:                    <b_base> <weight_offset> <b_bytes> [<b_source>]
+TABLES = {'npu': ('programs.txt', 'npu-programs', {'2': 16, '3': 17}, 2, 13),
+          'risc_v_npu': ('rv_programs.txt', 'rv-programs', {'4': 15, '5': 16}, 3, 13)}
+B_WEIGHTS, B_INPUT = 0, 1   #: b_source
 RV_KERNEL_WORDS = 5     #: words of a risc_v_npu ``kernel`` line
 
 
-def read_programs(package: Path, device: str) -> list[tuple[GemmPlan, tuple[int, int]]]:
-    """Per program index, its GEMM plan and where its whole B is: (weight_offset, b_bytes).
+def read_programs(package: Path, device: str) -> list[tuple[GemmPlan, tuple[int, int], int]]:
+    """Per program index, its GEMM plan, where its whole B is in weights.bin
+    (weight_offset, b_bytes) and its b_source (B_WEIGHTS or B_INPUT).
 
     The device's own code (ISA words, RISC-V kernels) is not read; a
     risc_v_npu task's kernel index is only checked against the kernel lines.
     """
     if device not in TABLES:
         raise DelegateError(f'the host backend does not know device {device!r}')
-    name, header, shape, field, fixed = TABLES[device]
+    name, tag, formats, shape, field = TABLES[device]
     path = Path(package) / name
     try:
         lines = path.read_text().split('\n')
     except OSError as error:
         raise DelegateError(f'cannot read {path}: {error}') from error
-    if lines[0].split()[:2] != list(header):
-        raise DelegateError(f'{name}: expected format {" ".join(header)}, found {lines[0][:40]!r}; '
-                            'export the model again')
+    head = lines[0].split()[:2]
+    if len(head) != 2 or head[0] != tag or head[1] not in formats:
+        raise DelegateError(f'{name}: expected format {tag} {" or ".join(formats)}, '
+                            f'found {lines[0][:40]!r}; export the model again')
+    fixed = formats[head[1]]
+    has_source = head[1] == max(formats)
     programs, kernels = [], 0
     for line in lines[1:]:
         words = line.split()
@@ -78,7 +87,11 @@ def read_programs(package: Path, device: str) -> list[tuple[GemmPlan, tuple[int,
         if device == 'risc_v_npu' and not 0 <= int(words[2]) < kernels:
             raise DelegateError(f'{name}: task {words[1]} names no kernel')
         m, n, k, tm, tn, tk = (int(w) for w in words[shape:shape + 6])
-        programs.append((GemmPlan(m, n, k, tm, tn, tk), (int(words[field]), int(words[field + 1]))))
+        source = int(words[field + 2]) if has_source else B_WEIGHTS
+        if source not in (B_WEIGHTS, B_INPUT):
+            raise DelegateError(f'{name}: task {words[1]} has an unknown b_source')
+        programs.append((GemmPlan(m, n, k, tm, tn, tk), (int(words[field]), int(words[field + 1])),
+                         source))
     return programs
 
 
@@ -102,7 +115,10 @@ class HostBackend:
     def __init__(self, package: Path, device: str) -> None:
         self.device = device
         self.programs = read_programs(package, device)
-        self.weights = np.memmap(Path(package) / 'weights.bin', dtype=np.int8, mode='r')
+        weights = Path(package) / 'weights.bin'
+        # np.memmap refuses an empty file (a package whose every B is dynamic).
+        self.weights = (np.memmap(weights, dtype=np.int8, mode='r') if weights.stat().st_size
+                        else np.zeros(0, np.int8))
         self.b: dict[int, np.ndarray] = {}
         self.calls = self.macs = 0
         self.error = 0
@@ -115,7 +131,7 @@ class HostBackend:
         """Program ``index``'s B as an INT32 ``K x N`` matrix, unpacked on first use."""
         b = self.b.get(index)
         if b is None:
-            plan, (offset, size) = self.programs[index]
+            plan, (offset, size), _ = self.programs[index]
             packed = self.weights[offset:offset + size]
             if packed.size != plan.b_bytes:
                 raise DelegateError(f'program {index}: B holds {packed.size} bytes, expected {plan.b_bytes}')
@@ -124,12 +140,16 @@ class HostBackend:
 
     def _execute(self, index: int, buffers, count: int) -> int:
         try:
-            plan = self.programs[index][0]
-            a = np.ctypeslib.as_array(ctypes.cast(buffers[0], ctypes.POINTER(ctypes.c_int8)),
-                                      shape=(plan.m, plan.k))
+            plan, _, source = self.programs[index]
+            a_size = plan.m * plan.k
+            data = np.ctypeslib.as_array(ctypes.cast(buffers[0], ctypes.POINTER(ctypes.c_int8)),
+                                         shape=(a_size + (plan.k * plan.n if source == B_INPUT else 0),))
+            a = data[:a_size].reshape(plan.m, plan.k)
+            b = (data[a_size:].reshape(plan.k, plan.n).astype(np.int32) if source == B_INPUT
+                 else self.matrix(index))
             out = np.ctypeslib.as_array(ctypes.cast(buffers[1], ctypes.POINTER(ctypes.c_int32)),
                                         shape=(plan.m, plan.n))
-            np.matmul(a.astype(np.int32), self.matrix(index), out=out)
+            np.matmul(a.astype(np.int32), b, out=out)
             self.calls += 1
             self.macs += plan.m * plan.n * plan.k
             return 0

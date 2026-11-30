@@ -146,8 +146,9 @@ bool isStatic(Type t) {
 }
 
 // The delegate declarations of the CPU graph, in id order: bodiless private
-// functions with a device and an id, one static tensor in and one out, ids
-// 0..n-1 without gaps or repeats.
+// functions with a device and an id, one or more static tensors in (a claim
+// rule's dynamic form takes two, A and B; the call concatenates them in one
+// input buffer) and one out, ids 0..n-1 without gaps or repeats.
 FailureOr<std::vector<DelegateEntry>> declarations(ModuleOp module, std::string &error) {
   std::vector<DelegateEntry> table;
   for (auto fn : module.getOps<func::FuncOp>()) {
@@ -156,13 +157,17 @@ FailureOr<std::vector<DelegateEntry>> declarations(ModuleOp module, std::string 
       continue;
     auto device = fn->getAttrOfType<StringAttr>(kDeviceAttr);
     FunctionType type = fn.getFunctionType();
-    if (!device || !fn.isExternal() || !fn.isPrivate() || type.getNumInputs() != 1 ||
-        type.getNumResults() != 1 || !isStatic(type.getInput(0)) || !isStatic(type.getResult(0))) {
+    bool staticInputs = type.getNumInputs() >= 1 && llvm::all_of(type.getInputs(), isStatic);
+    if (!device || !fn.isExternal() || !fn.isPrivate() || !staticInputs ||
+        type.getNumResults() != 1 || !isStatic(type.getResult(0))) {
       error = "@" + fn.getName().str() + ": a delegate declaration is a private function without "
-              "a body, with a pynqo.device, one static tensor argument and one static tensor result";
+              "a body, with a pynqo.device, static tensor arguments and one static tensor result";
       return failure();
     }
-    table.push_back({id.getInt(), device.getValue().str(), -1, byteSize(type.getInput(0)),
+    int64_t inputBytes = 0;
+    for (Type input : type.getInputs())
+      inputBytes += byteSize(input);
+    table.push_back({id.getInt(), device.getValue().str(), -1, inputBytes,
                      byteSize(type.getResult(0)), type});
   }
   llvm::sort(table, [](const DelegateEntry &a, const DelegateEntry &b) { return a.id < b.id; });

@@ -25,6 +25,34 @@ int32_t aOffset(const Program &p, int32_t mi, int32_t kc) {
   return mi * cdiv(p.k, p.tk) * align8(p.tm * p.tk) + kc * align8(rowsOf(p, mi) * p.tk);
 }
 int32_t cTileStride(const Program &p, int32_t mi) { return align8(4 * rowsOf(p, mi) * p.tn); }
+/* layout.py GemmPlan.b_panel: one column tile of B, every K chunk. */
+int32_t bPanel(const Program &p) {
+  int32_t kt = cdiv(p.k, p.tk);
+  return (kt - 1) * align8(p.tk * p.tn) + align8(depthOf(p, kt - 1) * p.tn);
+}
+
+/* The program's whole B into the stage window. From weights.bin it is a copy
+ * of the block the back end packed; from the input (b_source 1) the INT8
+ * K x N B after A is packed here into the same layout (layout.py pack_b),
+ * padding zeroed. */
+void stageWeights(const Program &p, const int8_t *input, uint8_t *stage) {
+  if (p.bSource == B_WEIGHTS) {
+    std::memcpy(stage, rt.weights + p.weightOffset, p.bBytes);
+    return;
+  }
+  const int8_t *b = input + static_cast<int64_t>(p.m) * p.k;
+  const int32_t panel = bPanel(p), kt = cdiv(p.k, p.tk), nt = cdiv(p.n, p.tn);
+  std::memset(stage, 0, p.bBytes);
+  for (int32_t ni = 0; ni < nt; ++ni) {
+    const int32_t cols = colsOf(p, ni);
+    for (int32_t kc = 0; kc < kt; ++kc) {
+      uint8_t *tile = stage + ni * panel + kc * align8(p.tk * p.tn);
+      const int8_t *src = b + static_cast<int64_t>(kc) * p.tk * p.n + ni * p.tn;
+      for (int32_t r = 0, rows = depthOf(p, kc); r < rows; ++r)
+        std::memcpy(tile + r * cols, src + static_cast<int64_t>(r) * p.n, cols);
+    }
+  }
+}
 
 void prepareActivation(const Program &p, const int8_t *a, uint8_t *dst) {
   int32_t mt = cdiv(p.m, p.tm), kt = cdiv(p.k, p.tk);
@@ -100,7 +128,7 @@ int executeProfiled(int64_t index, const Program &p, void **buffers) {
   const int64_t packed = nowNs();
   recordEvent(index, PREPARE_ACTIVATION, begin, packed);
   const uint64_t *words = static_cast<const uint64_t *>(rt.code.virt);
-  std::memcpy(rt.stage.virt, rt.weights + p.weightOffset, p.bBytes);
+  stageWeights(p, static_cast<const int8_t *>(buffers[0]), static_cast<uint8_t *>(rt.stage.virt));
   const int64_t staged = nowNs();
   int32_t status = runProgram(p, words);
   const int64_t ran = nowNs();
@@ -143,7 +171,7 @@ extern "C" int npu_rt_execute(int64_t index, void **buffers, int count) {
   uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
   prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io);
   const uint64_t *words = static_cast<const uint64_t *>(rt.code.virt);
-  std::memcpy(rt.stage.virt, rt.weights + p.weightOffset, p.bBytes);
+  stageWeights(p, static_cast<const int8_t *>(buffers[0]), static_cast<uint8_t *>(rt.stage.virt));
   if (int32_t status = runProgram(p, words))
     return fail(index, status);
   finish(p);

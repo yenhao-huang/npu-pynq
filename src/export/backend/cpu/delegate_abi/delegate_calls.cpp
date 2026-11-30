@@ -2,13 +2,19 @@
 //
 // The middle end left every delegated subgraph as a call to a bodiless
 // declaration. The CPU code calls the runtime's dispatcher instead, with the
-// argument and result as raw bytes:
+// arguments and result as raw bytes:
 //
-//   %r = func.call @__delegate_<id>(%x)
-//     ->  %in  = memref.alloc() : memref<Bxi8>    viewed as %x's type, %x stored into it
+//   %r = func.call @__delegate_<id>(%x, %y)
+//     ->  %in  = memref.alloc() : memref<Bxi8>    %x viewed at byte 0 and %y right
+//                                                 after it, each stored into its view
 //         %out = memref.alloc() : memref<Cxi8>    viewed as %r's type
 //         func.call @__delegate__(%id, %in, %out) : (i64, memref<?xi8>, memref<?xi8>) -> ()
 //         %r = bufferization.to_tensor %out-view
+//
+// A delegate with several arguments (a claim rule's dynamic form, A and B)
+// gets them concatenated in argument order, without padding, in the one input
+// buffer: the device splits them by the shapes in its program table. One
+// argument is laid out exactly as before.
 //
 // This runs on tensors, once, before the per-target pipeline in
 // cpu/mlir/pipeline.cpp bufferizes. The C interface of __delegate__, which
@@ -25,6 +31,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/SymbolTable.h"
+
+#include "llvm/ADT/STLExtras.h"
 
 using namespace mlir;
 
@@ -54,34 +62,51 @@ func::FuncOp declareDispatcher(ModuleOp module) {
   return fn;
 }
 
-// A byte buffer of `type`'s size and a typed view of it.
-std::pair<Value, Value> allocBytes(OpBuilder &b, Location loc, RankedTensorType type,
-                                   MemRefType dynBytes) {
-  auto raw = MemRefType::get({byteSize(type)}, b.getI8Type());
+// A byte buffer holding `types` one after the other, and a typed view of each.
+std::pair<Value, SmallVector<Value>> allocBytes(OpBuilder &b, Location loc,
+                                                ArrayRef<RankedTensorType> types,
+                                                MemRefType dynBytes) {
+  int64_t total = 0;
+  for (RankedTensorType type : types)
+    total += byteSize(type);
+  auto raw = MemRefType::get({total}, b.getI8Type());
   Value buffer = memref::AllocOp::create(b, loc, raw, b.getI64IntegerAttr(64));
-  Value zero = arith::ConstantIndexOp::create(b, loc, 0);
-  auto viewType = MemRefType::get(type.getShape(), type.getElementType());
-  Value view = memref::ViewOp::create(b, loc, viewType, buffer, zero, ValueRange{});
+  SmallVector<Value> views;
+  int64_t offset = 0;
+  for (RankedTensorType type : types) {
+    Value shift = arith::ConstantIndexOp::create(b, loc, offset);
+    auto viewType = MemRefType::get(type.getShape(), type.getElementType());
+    views.push_back(memref::ViewOp::create(b, loc, viewType, buffer, shift, ValueRange{}));
+    offset += byteSize(type);
+  }
   Value flat = memref::CastOp::create(b, loc, dynBytes, buffer);
-  return {flat, view};
+  return {flat, views};
 }
 
 LogicalResult lower(func::CallOp call, int64_t id, func::FuncOp dispatcher) {
-  if (call.getNumOperands() != 1 || call.getNumResults() != 1)
-    return call.emitError("a delegate call takes one tensor and returns one");
-  auto inType = dyn_cast<RankedTensorType>(call.getOperand(0).getType());
+  if (call.getNumOperands() < 1 || call.getNumResults() != 1)
+    return call.emitError("a delegate call takes one or more tensors and returns one");
+  SmallVector<RankedTensorType> inTypes;
+  for (Value operand : call.getOperands()) {
+    auto type = dyn_cast<RankedTensorType>(operand.getType());
+    if (!type || !type.hasStaticShape())
+      return call.emitError("delegated tensors must have static shapes");
+    inTypes.push_back(type);
+  }
   auto outType = dyn_cast<RankedTensorType>(call.getResult(0).getType());
-  if (!inType || !outType || !inType.hasStaticShape() || !outType.hasStaticShape())
+  if (!outType || !outType.hasStaticShape())
     return call.emitError("delegated tensors must have static shapes");
 
   OpBuilder b(call);
   Location loc = call.getLoc();
   auto dynBytes = cast<MemRefType>(dispatcher.getFunctionType().getInput(1));
-  auto [inFlat, inView] = allocBytes(b, loc, inType, dynBytes);
-  // The delegate reads this buffer as raw bytes, so %x must really be stored in it.
-  bufferization::MaterializeInDestinationOp::create(b, loc, call.getOperand(0), inView)
-      .setWritable(true);
-  auto [outFlat, outView] = allocBytes(b, loc, outType, dynBytes);
+  auto [inFlat, inViews] = allocBytes(b, loc, inTypes, dynBytes);
+  // The delegate reads this buffer as raw bytes, so each argument must really
+  // be stored in it.
+  for (auto [operand, view] : llvm::zip(call.getOperands(), inViews))
+    bufferization::MaterializeInDestinationOp::create(b, loc, operand, view).setWritable(true);
+  auto [outFlat, outViews] = allocBytes(b, loc, {outType}, dynBytes);
+  Value outView = outViews.front();
   Value idValue = arith::ConstantIntOp::create(b, loc, id, 64);
   auto dispatch = func::CallOp::create(b, loc, dispatcher, ValueRange{idValue, inFlat, outFlat});
   // The middle end's kernel number moves to the call that runs the delegate.

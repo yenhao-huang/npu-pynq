@@ -309,9 +309,10 @@ upstream MLIR headers only, so each tool compiles it against its own MLIR.
 Includes inside a delegate are relative to the including file, because both
 delegates have the same names (`spec/layout.h`, ...). In
 `backend/delegates/npu/`, `allow_op.h` holds `npu::isClaimable` (INT8
-contractions on constant weights), and `NpuCodegen` (`spec/`, `package/`,
-linked by `pynqo-backend` only) packs a claimed contraction's weights as B
-tiles and encodes its ISA program; its C++ encoder is a port of
+contractions on a constant weight, or on a right operand known only at run
+time, whose B libnpu_rt packs at every call), and `NpuCodegen` (`spec/`,
+`package/`, linked by `pynqo-backend` only) packs a claimed contraction's
+constant weights as B tiles and encodes its ISA program; its C++ encoder is a port of
 `src/vendors/npu_pynq/spec/isa.py` and `layout.py`.
 `backend/delegates/risc_v_npu/` mirrors it with its own copy of the claim
 rule and `RvNpuCodegen` (`mlir/` one kernel per GEMM shape: the claimed

@@ -26,12 +26,19 @@ struct DataLayout {
   int64_t aBase, aBytes, cBase, cBytes, bBase, bBytes;
 };
 
+// Where a program's B comes from: weights.bin (the claim rule's weight form,
+// packed at export), or the delegate's input buffer after A (the dynamic
+// form: librv_npu_rt packs it at every call into the same layout, at bBase;
+// weightOffset is then 0).
+enum class BSource { Weights = 0, Input = 1 };
+
 struct Program {
   int64_t id;
   GemmPlan plan;
   int64_t weightOffset;  // the task's B tiles in weights.bin
   DataLayout data;
   int64_t kernel = -1;   // index into the package's kernels
+  BSource bSource = BSource::Weights;
 };
 
 // One compiled kernel: the flat image and what it uses from its load address

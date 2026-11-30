@@ -45,9 +45,10 @@ int npu_rt_requirements(const char *package_dir, uint32_t sizes[3]);
  * platform == NULL runs the simulator. 0 on success; see npu_rt_error(). */
 int npu_rt_load(const char *package_dir, const npu_rt_platform *platform);
 
-/* Run program `index`: buffers[0] the INT8 M x K input, buffers[1] the INT32
- * M x N output (the K planes summed, wrapping). 0 on success, else the ISA
- * error code. */
+/* Run program `index`: buffers[0] the INT8 M x K input (for a program whose B
+ * comes from the input, b_source 1, the INT8 K x N B follows right after it),
+ * buffers[1] the INT32 M x N output (the K planes summed, wrapping). 0 on
+ * success, else the ISA error code. */
 int npu_rt_execute(int64_t index, void **buffers, int count);
 
 /* calls, jobs, cycles, macs, polls, error, error_program */
@@ -88,8 +89,14 @@ void npu_rt_close(void);
 
 namespace npu_rt {
 
+/* Where a program's B comes from (programs.txt b_source): weights.bin at
+ * weight_offset, or the input buffer after A, packed here at every call into
+ * the same tile layout (weight_offset is then 0). */
+enum BSource : int32_t { B_WEIGHTS = 0, B_INPUT = 1 };
+
 struct Program {
   int32_t m, n, k, tm, tn, tk, aBytes, cBase, cBytes;
+  int32_t bSource = B_WEIGHTS;
   int32_t wordOffset, length;  /* the ISA program in programs.bin, END included */
   int64_t weightOffset;        /* the whole B, in weights.bin */
   int32_t bBytes;              /* ceil(n / tn) * b_panel */
