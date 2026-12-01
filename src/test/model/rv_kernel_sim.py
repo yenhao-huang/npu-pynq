@@ -620,6 +620,9 @@ def read_package(path: str | Path) -> Package:
     <kernel_count> <task_count>``; ``kernel <index> <offset> <bin_bytes>
     <mem_bytes>`` per kernel; ``task <id> <kernel> <m> <n> <k> <tm> <tn> <tk>
     <a_bytes> <c_base> <c_bytes> <b_base> <weight_offset> <b_bytes>``.
+    Format 5 (issue #228) adds ``<b_source>`` at the end of the task line;
+    where B comes from does not change the jobs, so it is dropped and the
+    package is read as format 4.
     """
     path = Path(path)
     lines = [line.split() for line in (path / 'rv_programs.txt').read_text().splitlines() if line.strip()]
@@ -627,9 +630,12 @@ def read_package(path: str | Path) -> Package:
     if head[:1] != ['rv-programs'] or len(head) < 2:
         raise ValueError(f'{path}/rv_programs.txt: unknown format')
     version = int(head[1])
+    if version == 5:
+        lines = [f[:-1] if f[:1] == ['task'] else f for f in lines]
+        version = 4
     if version not in (2, 3, 4) or len(head) != (7 if version == 4 else 8):
         raise ValueError(f'{path}/rv_programs.txt: format {head[1]} with {len(head)} header fields; '
-                         'formats 2, 3 and 4 are read')
+                         'formats 2 to 5 are read')
     body = iter(lines[1:])
     blob = (path / 'rv_programs.bin').read_bytes()
     kernels: list[Kernel] = []

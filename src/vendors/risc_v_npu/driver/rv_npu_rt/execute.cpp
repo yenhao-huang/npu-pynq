@@ -71,10 +71,28 @@ void reduceOutput(const Program &p, const uint8_t *src, int32_t *c) {
   }
 }
 
-/* Stage the program's whole B at io + b_base. */
-void prepareWeights(const Program &p) {
-  uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
-  std::memcpy(io + p.bBase, rt.weights + p.weightOffset, p.bBytes);
+/* Stage the program's whole B at io + b_base. From weights.bin it is a copy
+ * of the block the back end packed; from the input (b_source 1) the INT8
+ * K x N B after A is packed here into the same layout (layout.py pack_b),
+ * padding zeroed. */
+void prepareWeights(const Program &p, const int8_t *input) {
+  uint8_t *dst = static_cast<uint8_t *>(rt.io.virt) + p.bBase;
+  if (p.bSource == B_WEIGHTS) {
+    std::memcpy(dst, rt.weights + p.weightOffset, p.bBytes);
+    return;
+  }
+  const int8_t *b = input + static_cast<int64_t>(p.m) * p.k;
+  const int32_t panel = bPanel(p), kt = ceilDiv(p.k, p.tk), nt = ceilDiv(p.n, p.tn);
+  std::memset(dst, 0, p.bBytes);
+  for (int32_t ni = 0; ni < nt; ++ni) {
+    const int32_t cols = colsOf(p, ni);
+    for (int32_t kc = 0; kc < kt; ++kc) {
+      uint8_t *tile = dst + ni * panel + kc * align8(p.tk * p.tn);
+      const int8_t *src = b + static_cast<int64_t>(kc) * p.tk * p.n + ni * p.tn;
+      for (int32_t r = 0, rows = depthOf(p, kc); r < rows; ++r)
+        std::memcpy(tile + r * cols, src + static_cast<int64_t>(r) * p.n, cols);
+    }
+  }
 }
 
 int fail(int64_t index, int32_t status) {
@@ -99,7 +117,7 @@ int executeProfiled(int64_t index, const Program &p, void **buffers) {
   prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io);
   const int64_t packed = nowNs();
   recordEvent(index, PREPARE_ACTIVATION, begin, packed);
-  prepareWeights(p);
+  prepareWeights(p, static_cast<const int8_t *>(buffers[0]));
   const int64_t staged = nowNs();
   int32_t status = pynqRun(p);
   const int64_t ran = nowNs();
@@ -141,7 +159,7 @@ extern "C" int rv_npu_rt_execute(int64_t index, void **buffers, int count) {
     return executeProfiled(index, p, buffers);
   uint8_t *io = static_cast<uint8_t *>(rt.io.virt);
   prepareActivation(p, static_cast<const int8_t *>(buffers[0]), io);
-  prepareWeights(p);
+  prepareWeights(p, static_cast<const int8_t *>(buffers[0]));
   if (int32_t status = pynqRun(p))
     return fail(index, status);
   finish(p);

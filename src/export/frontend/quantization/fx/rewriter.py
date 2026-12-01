@@ -5,12 +5,14 @@
     a. mismatch_type_handler  x -> quant.quantize_per_tensor -> aten._int_mm(x_q, W_q)
                                 -> quant.dequantize(., s_a, s_w) -> + bias
 
-Pass b knows no op. It swaps the INT8 weight buffer in for the float weight
-and, for a layer with an activation scale, inserts the quantize before the
-op's activation input and the dequantize after the op. The op and its other
+Pass b knows no op. It registers every plan entry's tensors as buffers. For an
+op with a weight it swaps the INT8 weight buffer in for the float weight and,
+for a layer with an activation scale, inserts the quantize before the op's
+activation input and the dequantize after the op. The op and its other
 arguments (the bias too) are untouched, so the graph in between is never run
 (an aten.linear on INT8 operands would overflow); it only has to be a valid FX
-graph for pass a.
+graph for pass a. An op without a weight quantizes inputs it computes itself,
+so its rule in pass a places its quantizes from its buffers.
 
 Pass a holds one rule per op: it replaces each op that now consumes INT8
 operands with its integer form (symmetric INT8, zero point 0, for every
@@ -20,14 +22,42 @@ scheme; a scheme that needs another lowering adds its rule here):
                 float bias added after the dequantize, the result reshaped back
     conv2d      pad + im2col in (ky, kx, c) order before the quantize (the order
                 the quantizer lays the conv weight out in), aten._int_mm, the
-                float bias added after the dequantize, the result back to NCHW
+                float bias added after the dequantize, the result back to NCHW;
+                ungrouped and undilated only
     embedding   no activation quantization, so pass b only swapped in the INT8
                 table; the lookup becomes rows of that table times their row
                 scale
+    attention   Q·Kᵀ and P·V as per-head INT8 GEMMs of two activations (aten._int_mm
+                whose right operand is known only at run time: the claim rule's
+                dynamic form, delegates/<device>/allow_op.h), with
+                the scales of OPS['attention'].scales as buffers
+                <module path>_attention_<i>_{q,k,v,p}_scale:
 
-The layout steps are the ``_rows`` ... ``_lookup`` functions below, which the
-re-export traces into ATen ops. The Rewriter decides no number: the tensors are
-the plan's, and qmax (for quantize_per_tensor) is the scheme's.
+        Qq = quantize(Q, s_q)                   [H, T, D] INT8
+        Kq = quantize(K, s_k)ᵀ per K/V head     [G, D, S] INT8
+        Vq = quantize(V, s_v)                   [G, S, D] INT8
+        per head h, its K/V head g = h // group:
+          A_h = _int_mm(Qq[h], Kq[g])           [T, S] INT32
+        P  = softmax(dequantize(A, s_q, s_k) * scale + mask)
+        Pq = quantize(P, s_p)                   [H, T, S] INT8
+        per head h:
+          C_h = _int_mm(Pq[h], Vq[g])           [T, D] INT32
+        O  = dequantize(C, s_p, s_v)            [1, H, T, D]
+
+                Only the GEMMs are per head; the elementwise work runs once
+                over every head as 2-D tensors (the form quantize_per_tensor
+                and dequantize take). K and V may have fewer heads than Q
+                (enable_gqa); when they reach the node as repeat_kv's copy
+                (unsqueeze(x, 2) -> expand -> reshape to H heads), the rule
+                reads x, so each K/V head is quantized and transposed once.
+                The mask is additive or boolean, broadcast to [1, H, T, S];
+                is_causal is the lower-triangular boolean mask. Batch 1, no
+                dropout
+
+The layout steps are the ``_rows`` ... ``_int8_attention`` functions below, which the
+re-export traces into ATen ops. The Rewriter decides no quantization number:
+the tensors are the plan's, and qmax (for quantize_per_tensor) is the scheme's
+(attention's softmax scale, 1 / sqrt(head_dim) by default, is SDPA's own).
 """
 
 from __future__ import annotations
@@ -38,11 +68,12 @@ import torch
 from torch import fx
 
 from src.export.frontend.quantization.fx import custom_ops
-from src.export.frontend.quantization.fx.utils.share import QuantizedOp, attr, layer_key, parse, select
+from src.export.frontend.quantization.fx.utils.share import OPS, QuantizedOp, attr, layer_key, layer_name, parse, select
 
 # The custom ops' overloads, which a graph node calls (fx/custom_ops.py registers them).
 QUANTIZE = getattr(torch.ops, custom_ops.NAMESPACE).quantize_per_tensor.default
 DEQUANTIZE = getattr(torch.ops, custom_ops.NAMESPACE).dequantize.default
+aten = torch.ops.aten
 
 
 class Rewriter:
@@ -71,15 +102,22 @@ class Rewriter:
     # --- b ----------------------------------------------------------------------------
 
     def insert_qdq_op(self) -> None:
-        """Pass b, knowing no op: the INT8 weight buffer in place of the float weight and, for
-        a layer with an activation scale, the quantize before its input and the dequantize after."""
+        """Pass b, knowing no op: every plan entry's tensors as buffers; for an op with a weight,
+        the INT8 weight buffer in place of the float weight and, for a layer with an activation
+        scale, the quantize before its input and the dequantize after."""
         graph, self.inserted = self.gm.graph, []
         for node in select(self.gm, self.ops):
             kind, args = parse(node)
             key = layer_key(self.gm, kind, args)
             if key not in self.plan:
-                raise KeyError(f'no plan entry for {kind} weight {args["weight"].target}; '
+                raise KeyError(f'no plan entry for {kind} layer {layer_name(kind, args)}; '
                                'the plan must cover every node of the ops being replaced')
+            if not OPS[kind].weight:
+                with graph.inserting_before(node):
+                    buffers = tuple(self._buffer(f'{layer_name(kind, args)}_{name}_scale', t)
+                                    for name, t in zip(OPS[kind].scales, self.plan[key].tensors(), strict=True))
+                self.inserted.append(dict(node=node, kind=kind, args=args, buffers=buffers))
+                continue
             weight = args['weight'].target
             entry = dict(node=node, kind=kind, args=args, shape=tuple(attr(self.gm, weight).shape))
             self.inserted.append(entry)
@@ -107,6 +145,9 @@ class Rewriter:
         contraction's float bias moves after the dequantize (see the module docstring)."""
         graph = self.gm.graph
         for entry in self.inserted:
+            if entry['kind'] == 'attention':
+                self._attention(entry)
+                continue
             node, kind, args, buffers = entry['node'], entry['kind'], entry['args'], entry['buffers']
             if kind == 'embedding':
                 with graph.inserting_before(node):
@@ -119,6 +160,9 @@ class Rewriter:
             if kind == 'linear':
                 rows, back = (_rows, (x, k)), (_unrows, (x, n))
             else:
+                if args['groups'] != 1 or args['dilation'] != (1, 1):
+                    raise ValueError(f'{layer_name(kind, args)}: INT8 conv2d supports ungrouped, '
+                                     'undilated convolutions only')
                 layout = (entry['shape'][2:], args['stride'], args['padding'])
                 rows, back = (_im2col, (x, *layout)), (_col2im, (x, *layout, n))
             with graph.inserting_before(quantize):
@@ -135,6 +179,32 @@ class Rewriter:
                 result = graph.call_function(back[0], (last, *back[1]))
             for user in users:
                 user.replace_input_with(entry['dequantize'], result)
+
+    def _attention(self, entry: dict) -> None:
+        """Pass a's attention rule: the node becomes ``_int8_attention`` on the K/V heads, its
+        buffers the Q, K, V and P scales (OPS['attention'].scales)."""
+        graph, node, args = self.gm.graph, entry['node'], entry['args']
+        name = layer_name(entry['kind'], args)
+        if args['dropout_p']:
+            raise ValueError(f'{name}: INT8 attention takes no dropout')
+        q = args['q'].meta['val']
+        if q.dim() != 4 or q.shape[0] != 1:
+            raise ValueError(f'{name}: INT8 attention expects Q as [1, heads, tokens, head_dim]')
+        heads, head_dim = q.shape[1], q.shape[3]
+        k, v = _kv_heads(args['k'], heads), _kv_heads(args['v'], heads)
+        if k.meta['val'].shape[1] != v.meta['val'].shape[1]:
+            # Only one is repeat_kv's copy: keep both as copied, exact but each K/V head is then
+            # quantized once per query head.
+            k, v = args['k'], args['v']
+        kv_heads = k.meta['val'].shape[1]
+        if heads % kv_heads:
+            raise ValueError(f'{name}: {heads} query heads do not share {kv_heads} K/V heads evenly')
+        scale = args['scale'] if args['scale'] is not None else 1.0 / head_dim ** 0.5
+        with graph.inserting_before(node):
+            new = graph.call_function(_int8_attention, (args['q'], k, v, args['mask'], *entry['buffers'],
+                                                        float(scale), bool(args['is_causal']), self.qmax))
+        node.replace_all_uses_with(new)
+        graph.erase_node(node)
 
     # --- after both passes -------------------------------------------------------------
 
@@ -201,3 +271,56 @@ def _lookup(ids: torch.Tensor, qweight: torch.Tensor, scale: torch.Tensor) -> to
     rows = qweight.index_select(0, ids.reshape(-1)).to(torch.float32)
     out = rows * scale.index_select(0, ids.reshape(-1))[:, None]
     return out.reshape(*ids.shape, qweight.shape[1])
+
+
+def _kv_heads(node: fx.Node, heads: int) -> fx.Node:
+    """repeat_kv's input when ``node`` is its copy of [1, G, S, D] to ``heads`` heads
+    (unsqueeze(x, 2) -> expand to [1, G, heads / G, S, D] -> reshape to [1, heads, S, D]),
+    else ``node``. Read while rewriting; not traced."""
+    if node.target in (aten.reshape.default, aten.view.default):
+        expand = node.args[0]
+        if isinstance(expand, fx.Node) and expand.target == aten.expand.default:
+            unsqueeze = expand.args[0]
+            if (isinstance(unsqueeze, fx.Node) and unsqueeze.target == aten.unsqueeze.default
+                    and unsqueeze.args[1] == 2):
+                source = unsqueeze.args[0]
+                _, kv_heads, slots, dim = source.meta['val'].shape
+                if (heads % kv_heads == 0
+                        and tuple(expand.meta['val'].shape) == (1, kv_heads, heads // kv_heads, slots, dim)
+                        and tuple(node.meta['val'].shape) == (1, heads, slots, dim)):
+                    return source
+    return node
+
+
+def _per_head_int_mm(a: torch.Tensor, b: torch.Tensor, group: int) -> torch.Tensor:
+    """[H, M, K] INT8 times [H / group, K, N] INT8 -> [H, M, N] INT32: one aten._int_mm per
+    head h, with b's head h // group, so each is a GEMM of two activations."""
+    return torch.stack([torch._int_mm(a[h], b[h // group]) for h in range(a.shape[0])])
+
+
+def _int8_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None,
+                    q_scale: torch.Tensor, k_scale: torch.Tensor, v_scale: torch.Tensor,
+                    p_scale: torch.Tensor, scale: float, is_causal: bool, qmax: int) -> torch.Tensor:
+    """Attention with Q·Kᵀ and P·V as per-head INT8 GEMMs (the module docstring's attention rule).
+
+    q [1, H, T, D]; k, v [1, G, S, D] with G dividing H; mask additive or boolean, broadcast to
+    [1, H, T, S], or None."""
+    heads, tokens, dim = q.shape[1], q.shape[2], q.shape[3]
+    kv_heads, slots = k.shape[1], k.shape[2]
+    group = heads // kv_heads
+    qa = QUANTIZE(q[0].reshape(heads * tokens, dim), q_scale, qmax).view(heads, tokens, dim)
+    ka = QUANTIZE(k[0].reshape(kv_heads * slots, dim), k_scale, qmax)
+    ka = ka.view(kv_heads, slots, dim).transpose(1, 2).contiguous()                     # [G, D, S]
+    va = QUANTIZE(v[0].reshape(kv_heads * slots, dim), v_scale, qmax).view(kv_heads, slots, dim)
+    acc = _per_head_int_mm(qa, ka, group)                                               # [H, T, S]
+    scores = DEQUANTIZE(acc.view(heads * tokens, slots), q_scale, k_scale) * scale
+    scores = scores.view(1, heads, tokens, slots)
+    if is_causal:
+        mask = torch.ones(tokens, slots, dtype=torch.bool).tril()
+    if mask is not None:
+        scores = scores.masked_fill(~mask, float('-inf')) if mask.dtype == torch.bool else scores + mask
+    p = torch.softmax(scores, dim=-1)
+    pa = QUANTIZE(p.reshape(heads * tokens, slots), p_scale, qmax).view(heads, tokens, slots)
+    acc = _per_head_int_mm(pa, va, group)                                               # [H, T, D]
+    out = DEQUANTIZE(acc.view(heads * tokens, dim), p_scale, v_scale)
+    return out.view(1, heads, tokens, dim)

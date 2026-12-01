@@ -1,10 +1,13 @@
 /* Load a package: the program table, the GEMM kernels, and the weights.
  *
- * rv_programs.txt (written by the back end's risc_v_npu delegate), format 4:
- *   rv-programs 4 <rows> <columns> <max_k> <kernel_count> <task_count>
+ * rv_programs.txt (written by the back end's risc_v_npu delegate), format 5:
+ *   rv-programs 5 <rows> <columns> <max_k> <kernel_count> <task_count>
  *   kernel <index> <offset> <bin_bytes> <mem_bytes>            (index 0, 1, ...)
  *   task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
- *        <b_base> <weight_offset> <b_bytes>                   (one line; id 0, 1, ...)
+ *        <b_base> <weight_offset> <b_bytes> <b_source>        (one line; id 0, 1, ...)
+ * b_source is 0 (B in weights.bin) or 1 (B in the input buffer after A,
+ * packed by execute.cpp at every call). Format 4 is the same without
+ * b_source (every B in weights.bin) and is still read.
  *
  * rv_programs.bin holds the package's RV32IMC kernels, one per GEMM shape,
  * back to back: kernel i is <bin_bytes> (a multiple of 8) at <offset>.
@@ -59,9 +62,9 @@ bool parse(const std::string &dir, std::vector<Program> &programs,
     error = "rv_programs.txt: unknown format";
     return false;
   }
-  if (version != 4) {
+  if (version != 4 && version != 5) {
     error = "rv_programs.txt: format " + std::to_string(version) +
-            " is not supported (this librv_npu_rt reads format 4: one kernel per GEMM shape, "
+            " is not supported (this librv_npu_rt reads formats 4 and 5: one kernel per GEMM shape, "
             "no parameter block, the whole B per task); export the model again";
     return false;
   }
@@ -94,6 +97,8 @@ bool parse(const std::string &dir, std::vector<Program> &programs,
     Program &p = programs[i];
     in >> tag >> id >> p.kernel >> p.m >> p.n >> p.k >> p.tm >> p.tn >> p.tk >> p.aBytes >>
         p.cBase >> p.cBytes >> p.bBase >> p.weightOffset >> p.bBytes;
+    if (version >= 5)
+      in >> p.bSource;
     if (!in || tag != "task" || id != i) {
       error = "rv_programs.txt: tasks out of order";
       return false;
@@ -112,7 +117,7 @@ bool parse(const std::string &dir, std::vector<Program> &programs,
       error = "rv_programs.txt: task " + std::to_string(i) + " has an overlapping data layout";
       return false;
     }
-    if (p.weightOffset < 0 ||
+    if (p.weightOffset < 0 || (p.bSource != B_WEIGHTS && p.bSource != B_INPUT) ||
         static_cast<int64_t>(p.bBytes) != static_cast<int64_t>(ceilDiv(p.n, p.tn)) * bPanel(p)) {
       error = "rv_programs.txt: task " + std::to_string(i) + " has a bad B record";
       return false;
@@ -227,7 +232,8 @@ extern "C" int rv_npu_rt_load(const char *package_dir, const rv_npu_rt_platform 
   }
   rt.weights = static_cast<const uint8_t *>(mapped);
   for (const Program &p : rt.programs)
-    if (static_cast<uint64_t>(p.weightOffset) + static_cast<uint64_t>(p.bBytes) > rt.weightBytes) {
+    if (p.bSource == B_WEIGHTS &&
+        static_cast<uint64_t>(p.weightOffset) + static_cast<uint64_t>(p.bBytes) > rt.weightBytes) {
       rt.message = "rv_programs.txt: a task's weights lie outside weights.bin";
       return -1;
     }

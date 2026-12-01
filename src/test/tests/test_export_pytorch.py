@@ -306,6 +306,20 @@ class QuantizedGraphTest(unittest.TestCase):
             quantize({'forward': torch.export.export(net, (torch.zeros(1, 16),), strict=False)}, 'w8a8')
 
 
+class LoweringLimitTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE_TORCH, 'torch is required')
+    def test_a_grouped_convolution_is_refused_by_the_rewriter(self):
+        import torch
+        from src.export.frontend.quantization import quantize
+
+        net = torch.nn.Conv2d(4, 4, 3, groups=2).eval()
+        x = torch.randn(1, 4, 6, 6)
+        with torch.no_grad():
+            programs = {'forward': torch.export.export(net, (x,), strict=False)}
+        with self.assertRaisesRegex(ValueError, 'ungrouped'):
+            quantize(programs, 'w8a8', {'forward': [(x,)]})
+
+
 def targets(ep):
     """op name -> how many call_function nodes of ``ep`` call it."""
     import collections
@@ -340,15 +354,19 @@ class QuantizationPassTest(unittest.TestCase):
         cls.programs = quantize(cls.float_programs, 'w8a8', {'prefill': calibration})
 
     def test_every_contraction_is_rewritten(self):
-        # 2 layers x 7 projections + lm_head; the embedding becomes an INT8 lookup.
+        # 2 layers x 7 projections + lm_head; the embedding becomes an INT8 lookup. Each
+        # layer's attention: Q·Kᵀ and P·V per head (2 x 4 GEMMs), Q, K, V and P quantized
+        # once, the two products dequantized once.
+        linear, attention = 15, 2
         for name, ep in self.programs.items():
             with self.subTest(program=name):
                 ops = targets(ep)
                 self.assertNotIn('aten.linear.default', ops)
                 self.assertNotIn('aten.embedding.default', ops)
-                self.assertEqual(ops['aten._int_mm.default'], 15)
-                self.assertEqual(ops['quant.quantize_per_tensor.default'], 15)
-                self.assertEqual(ops['quant.dequantize.default'], 15)
+                self.assertNotIn('aten.scaled_dot_product_attention.default', ops)
+                self.assertEqual(ops['aten._int_mm.default'], linear + attention * 2 * 4)
+                self.assertEqual(ops['quant.quantize_per_tensor.default'], linear + attention * 4)
+                self.assertEqual(ops['quant.dequantize.default'], linear + attention * 2)
                 # The activation quantization is inside the custom ops, not spelled out in ATen.
                 self.assertNotIn('aten.round.default', ops)
 
@@ -360,12 +378,13 @@ class QuantizationPassTest(unittest.TestCase):
                 self.assertFalse([n for n, t in ep.state_dict.items() if t.dtype == torch.float32 and t.dim() == 2])
 
     def test_decode_reads_the_scales_prefill_calibrated(self):
-        # Every activation scale is one [1] tensor that both programs read.
+        # Every activation scale is one [1] tensor that both programs read: one per linear
+        # layer, and Q, K, V and P's per attention layer.
         import torch
 
         scales = {k: [t for t in self.programs[k].state_dict.values()
                       if t.dtype == torch.float32 and tuple(t.shape) == (1,)] for k in ('decode', 'prefill')}
-        self.assertEqual(len(scales['prefill']), 15)
+        self.assertEqual(len(scales['prefill']), 15 + 2 * 4)
         self.assertEqual(sorted(id(t) for t in scales['decode']), sorted(id(t) for t in scales['prefill']))
 
     def test_programs_share_each_quantized_weight(self):

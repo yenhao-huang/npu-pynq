@@ -26,7 +26,7 @@
  *   - rv_npu_rt_load checks that the overlay reports the CVA6 scalar core
  *     (capability bit 7, RISCV_SCALAR_CORE in spec/abi.py).
  *
- * The package format (rv_programs.bin / rv_programs.txt, format 4) is described in
+ * The package format (rv_programs.bin / rv_programs.txt, format 5) is described in
  * src/vendors/risc_v_npu/README.md and in load.cpp.
  */
 #ifndef RV_NPU_RT_H
@@ -58,7 +58,9 @@ int rv_npu_rt_requirements(const char *package_dir, uint32_t sizes[2]);
  * 0 on success; see rv_npu_rt_error(). */
 int rv_npu_rt_load(const char *package_dir, const rv_npu_rt_platform *platform);
 
-/* Run program `index`: buffers[0] the INT8 M x K input, buffers[1] the INT32
+/* Run program `index`: buffers[0] the INT8 M x K input (for a program whose B
+ * comes from the input, b_source 1, the INT8 K x N B follows right after it),
+ * buffers[1] the INT32
  * M x N output (the K planes summed, wrapping modulo 2^32). 0 on success, else the ISA_ERROR code (a DONE code, an MMIO
  * fault or a matrix-core fault), 0xfd on a timeout, 0xfe on a bad call, 0xff
  * when the run ended without DONE or ERROR. */
@@ -100,8 +102,14 @@ void rv_npu_rt_close(void);
 
 namespace rv_npu_rt {
 
+/* Where a program's B comes from (rv_programs.txt b_source): weights.bin at
+ * weight_offset, or the input buffer after A, packed by execute.cpp at every
+ * call into the same tile layout (weight_offset is then 0). */
+enum BSource : int32_t { B_WEIGHTS = 0, B_INPUT = 1 };
+
 struct Program {
   int32_t kernel;          /* index into State::kernels */
+  int32_t bSource = B_WEIGHTS;
   int32_t m, n, k, tm, tn, tk, aBytes, cBase, cBytes, bBase;
   int64_t weightOffset;    /* the whole B, in weights.bin */
   int32_t bBytes;          /* ceil(n / tn) * b_panel */

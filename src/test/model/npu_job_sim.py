@@ -111,7 +111,9 @@ def read_package(path: str | Path) -> Package:
     <b_bytes> <nrel> <rel>...`` per segment. Format 2: no seg lines; the task
     line ends ``<word_offset> <length> <weight_offset> <b_bytes> <nrel>
     <rel>...`` instead of ``<segments>``. Relocations are word indices from
-    the program's first word (ADDR_B words).
+    the program's first word (ADDR_B words). Format 3 (issue #228) adds
+    ``<b_source>`` after ``<b_bytes>``; where B comes from does not change the
+    jobs, so it is dropped and the package is read as format 2.
     """
     path = Path(path)
     lines = [line.split() for line in (path / 'programs.txt').read_text().splitlines() if line.strip()]
@@ -119,8 +121,11 @@ def read_package(path: str | Path) -> Package:
     if head[:1] != ['npu-programs'] or len(head) != 7:
         raise ValueError(f'{path}/programs.txt: unknown format')
     version = int(head[1])
-    if version not in (1, 2):
-        raise ValueError(f'{path}/programs.txt: format {version}, only formats 1 and 2 are read')
+    if version not in (1, 2, 3):
+        raise ValueError(f'{path}/programs.txt: format {version}, only formats 1 to 3 are read')
+    if version == 3:
+        lines = [f[:14] + f[15:] if f[:1] == ['task'] else f for f in lines]
+        version = 2
     rows, columns, max_k, nwords, count = (int(v) for v in head[2:])
 
     def segment(nums: list[int], where: str) -> Segment:

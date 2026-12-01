@@ -341,16 +341,19 @@ class _Platform(ctypes.Structure):
 
 
 def write_package(root: Path, plan: layout.GemmPlan, b: np.ndarray,
-                  kernel: bytes, mem_bytes: int) -> layout.DataLayout:
-    """A one-delegate rv_programs.* package (format 4) holding ``kernel``."""
-    return write_tasks(root, [(plan, b, 0)], [(kernel, mem_bytes)])[0]
+                  kernel: bytes, mem_bytes: int, b_from_input: bool = False) -> layout.DataLayout:
+    """A one-delegate rv_programs.* package (format 4, or 5 with b_source 1 when
+    ``b_from_input``) holding ``kernel``."""
+    return write_tasks(root, [(plan, b, 0)], [(kernel, mem_bytes)], b_from_input)[0]
 
 
-def write_tasks(root: Path, tasks, kernels) -> list[layout.DataLayout]:
+def write_tasks(root: Path, tasks, kernels, b_from_input: bool = False) -> list[layout.DataLayout]:
     """An rv_programs.* package (format 4): ``kernels`` as (image, mem_bytes),
-    each image zero-padded to 8 bytes, and ``tasks`` as (plan, B, kernel index)."""
+    each image zero-padded to 8 bytes, and ``tasks`` as (plan, B, kernel index).
+    ``b_from_input`` writes format 5 with b_source 1 on every task: B follows A
+    in the input buffer and weights.bin is empty."""
     images = [image + bytes(-len(image) % 8) for image, _ in kernels]
-    lines = [f'rv-programs 4 16 16 256 {len(kernels)} {len(tasks)}']
+    lines = [f'rv-programs {5 if b_from_input else 4} 16 16 256 {len(kernels)} {len(tasks)}']
     offset = 0
     for i, (image, (_, mem_bytes)) in enumerate(zip(images, kernels)):
         lines.append(f'kernel {i} {offset} {len(image)} {mem_bytes}')
@@ -359,8 +362,10 @@ def write_tasks(root: Path, tasks, kernels) -> list[layout.DataLayout]:
     for i, (plan, b, kernel) in enumerate(tasks):
         data = layout.data_layout(plan)
         lines.append(f'task {i} {kernel} {plan.m} {plan.n} {plan.k} {plan.tm} {plan.tn} {plan.tk} '
-                     f'{plan.a_bytes} {data.c_base} {plan.c_bytes} {data.b_base} {len(weights)} {plan.b_bytes}')
-        weights += layout.pack_b(plan, b).tobytes()
+                     f'{plan.a_bytes} {data.c_base} {plan.c_bytes} {data.b_base} {len(weights)} {plan.b_bytes}'
+                     + (' 1' if b_from_input else ''))
+        if not b_from_input:
+            weights += layout.pack_b(plan, b).tobytes()
         layouts.append(data)
     (root / 'rv_programs.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
     (root / 'rv_programs.bin').write_bytes(b''.join(images))
@@ -521,6 +526,31 @@ class DriverOnHostTests(unittest.TestCase):
             stats = (ctypes.c_int64 * 7)()
             self.lib.rv_npu_rt_stats(stats)
             self.assertEqual(list(stats)[:3], [1, 3, 100])   # calls, jobs, cycles: one kernel run
+
+    def test_b_from_the_input_is_packed_into_the_b_window(self) -> None:
+        # Format 5, b_source 1: no weights.bin; the whole B is packed from the
+        # input buffer (A, then B) into the window at b_base, at every call.
+        rng = np.random.default_rng(3)
+        plan = layout.plan_gemm(16, 40, 300)   # 1 x 3 x 2 tiles
+        a = rng.integers(-128, 128, (plan.m, plan.k), dtype=np.int8)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = write_package(root, plan, None, b'\x13\x00\x00\x00', 64, b_from_input=True)
+            self.assertEqual((root / 'weights.bin').stat().st_size, 0)
+            platform, regs, io, code = self._platform(root, 0xFB)
+            self.assertEqual(self.lib.rv_npu_rt_load(str(root).encode(), ctypes.byref(platform)), 0,
+                             self.lib.rv_npu_rt_error())
+            for seed in (4, 5):
+                b = np.random.default_rng(seed).integers(-128, 128, (plan.k, plan.n), dtype=np.int8)
+                io[data.b_base:] = 0xEE              # stale bytes: the padding must be zeroed
+                packed = np.concatenate([a.ravel(), b.ravel()])
+                out = np.zeros((plan.m, plan.n), np.int32)
+                buffers = (ctypes.c_void_p * 2)(packed.ctypes.data, out.ctypes.data)
+                self.assertEqual(self.lib.rv_npu_rt_execute(0, buffers, 2), 0, self.lib.rv_npu_rt_error())
+                a0 = data.a_base
+                np.testing.assert_array_equal(io[a0:a0 + plan.a_bytes], layout.pack_a(plan, a).view(np.uint8))
+                staged = layout.pack_b(plan, b).view(np.uint8)
+                np.testing.assert_array_equal(io[data.b_base:data.b_base + staged.size], staged)
 
     def test_each_task_runs_its_own_kernel(self) -> None:
         # Two shapes, three tasks: tasks 0 and 2 share kernel 0, task 1 has kernel 1.

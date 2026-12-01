@@ -65,6 +65,28 @@ def mlp():
     return w8a8(nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 8)).eval())
 
 
+def int8_gram():
+    """One INT8 GEMM of two activations on a [32, 16] input: quantize(x) @ quantize(xᵀ),
+    the right operand known only at run time, as attention's K and V are."""
+    import torch
+    from src.export.frontend.quantization.fx import custom_ops
+
+    quant = getattr(torch.ops, custom_ops.NAMESPACE)
+
+    class Gram(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('scale', torch.tensor([0.05]))
+            self.register_buffer('columns', torch.full((32,), 0.05))
+
+        def forward(self, x):
+            a = quant.quantize_per_tensor(x, self.scale, 127)
+            b = quant.quantize_per_tensor(x.t().contiguous(), self.scale, 127)
+            return quant.dequantize(torch._int_mm(a, b), self.scale, self.columns)
+
+    return Gram().eval()
+
+
 def lower(net, d, emit='linalg', devices=('cpu',), shape=(1, 3, 8, 8)):
     """``net`` through to_mlir and pynqo-middle-end into directory ``d``; both files' paths."""
     import torch
@@ -261,6 +283,7 @@ class LoweringTest(unittest.TestCase):
 
 
 MLP_INPUT = (4, 16)
+GRAM_INPUT = (32, 16)
 # What the middle end promises pynqo-backend: a bodiless declaration in the CPU
 # graph, and the subgraph with the same id and type in the device's module.
 DECLARATION = (r'func\.func private @__delegate_(\d+)\(tensor<(\w+)xi8>\) -> tensor<(\w+)xi32> '
@@ -342,6 +365,33 @@ class DevicePartitionTest(unittest.TestCase):
         self.assertIn('module @risc_v_npu attributes {pynqo.device = "risc_v_npu"}', modules['risc_v_npu'])
         self.assertEqual(list(functions(modules['risc_v_npu'])), ['risc_v_npu_0', 'risc_v_npu_1'])
 
+    def test_a_gemm_of_two_activations_is_claimed_with_both_operands(self):
+        # The claim rule's dynamic form: the right operand is no constant, so
+        # the delegate takes (A, B) and its device function holds no weight.
+        for device in ('npu', 'risc_v_npu'):
+            with self.subTest(device=device):
+                _, text, modules = run_with_delegates(int8_gram(), 'linalg', ('cpu', device), GRAM_INPUT)
+                fns = functions(text)
+                declared = [h for name, (h, _) in fns.items() if name.startswith('__delegate_')]
+                self.assertEqual(len(declared), 1, list(fns))
+                self.assertIn('@__delegate_0(tensor<32x16xi8>, tensor<16x32xi8>) -> tensor<32x32xi32>',
+                              declared[0])
+                self.assertIn(f'pynqo.device = "{device}"', declared[0])
+                self.assertEqual(len(re.findall(r'call @__delegate_0\(%\w+, %\w+\)', fns['forward'][1])), 1)
+                self.assertNotIn('linalg.matmul', code(text))
+                subgraphs = functions(modules[device])
+                self.assertEqual(list(subgraphs), [f'{device}_0'])
+                header, body = subgraphs[f'{device}_0']
+                self.assertIn(f'@{device}_0(%arg0: tensor<32x16xi8>, %arg1: tensor<16x32xi8>)', header)
+                self.assertRegex(body, r'linalg\.matmul ins\(%arg0, %arg1 : tensor<32x16xi8>, '
+                                       r'tensor<16x32xi8>\) outs\(%\w+ : tensor<32x32xi32>\)')
+                self.assertNotIn('dense_resource', body)
+
+    def test_the_gemm_of_two_activations_stays_on_the_cpu_alone(self):
+        _, text, modules = run_with_delegates(int8_gram(), 'linalg', shape=GRAM_INPUT)
+        self.assertNotIn('@__delegate_', text)
+        self.assertEqual(modules, {})
+
     def test_unknown_device_lists_fail(self):
         for devices in (('cpu', 'gpu'), ('npu',), ('cpu', 'npu', 'npu')):
             with self.subTest(devices=devices), self.assertRaises(RuntimeError):
@@ -413,6 +463,60 @@ class BackendContractTest(unittest.TestCase):
             npu.write_text(text[:start] + text[text.index('\n  }\n', start) + 5:], encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, r'has no subgraph for delegate 1'):
                 self.backend(model, Path(d) / 'pkg', 'cpu,npu')
+
+    def test_a_dynamic_right_operand_is_compiled_with_b_from_the_input(self):
+        # The delegate's input is A then B (32 x 16 + 16 x 32 INT8), its program
+        # reads B from there (b_source 1), and weights.bin holds no B for it.
+        # b_source sits after b_bytes: word 15 of npu's task line (its
+        # relocations follow), the last word of risc_v_npu's.
+        for device, table, at in (('npu', 'programs', 15), ('risc_v_npu', 'rv_programs', -1)):
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as d:
+                _, model = lower(int8_gram(), d, devices=('cpu', device), shape=GRAM_INPUT)
+                self.backend(model, Path(d) / 'pkg', f'cpu,{device}')
+                compiled = json.loads((Path(d) / 'pkg' / 'compile.json').read_text())
+                self.assertEqual([(e['id'], e['device'], e['input_bytes'], e['output_bytes'])
+                                  for e in compiled['delegates']], [(0, device, 32 * 16 + 16 * 32, 32 * 32 * 4)])
+                tasks = json.loads((Path(d) / 'pkg' / f'{table}.json').read_text())['tasks']
+                self.assertEqual([(t['m'], t['n'], t['k'], t['b_source']) for t in tasks],
+                                 [(32, 32, 16, 'input')])
+                task = [line.split() for line in (Path(d) / 'pkg' / f'{table}.txt').read_text().split('\n')
+                        if line.startswith('task')]
+                self.assertEqual(task[0][at], '1')
+                cpu = code((Path(d) / 'pkg' / 'cpu.mlir').read_text())
+                self.assertEqual(len(re.findall(r'call @__delegate__\(', cpu)), 1)
+                self.assertNotIn('linalg.matmul', cpu)
+
+    def test_a_dynamic_right_operand_computes_what_the_cpu_does(self):
+        # End to end: the same model as a cpu-only package, on the host
+        # backend, and on libnpu_rt's simulator, which packs B (two 16-column
+        # tiles) from the input at every call.
+        import sys
+        import torch
+        from src.runtime.share.loader import ExportedPackage
+
+        if not sys.platform.startswith('linux'):
+            self.skipTest('running a package needs Linux')
+        net = int8_gram()
+        x = np.random.default_rng(7).standard_normal(GRAM_INPUT).astype(np.float32)
+        expected = net(torch.from_numpy(x)).numpy()
+        results = {}
+        with tempfile.TemporaryDirectory() as d:
+            for name, devices in (('cpu', ('cpu',)), ('npu', ('cpu', 'npu'))):
+                _, model = lower(net, Path(d) / name, devices=devices, shape=GRAM_INPUT)
+                out = Path(d) / f'{name}-pkg'
+                self.backend(model, out, ','.join(devices))
+                compiled = json.loads((out / 'compile.json').read_text())
+                (out / 'manifest.json').write_text(json.dumps({**compiled, 'format': pipeline.PACKAGE_FORMAT}))
+                for host in ((False,) if name == 'cpu' else (True, False)):
+                    package = ExportedPackage(out, host=host)
+                    got = np.zeros((32, 32), np.float32)
+                    package.call('forward', [x], [got])
+                    package.close()
+                    results[(name, host)] = got
+        for key, got in results.items():
+            with self.subTest(run=key):
+                np.testing.assert_array_equal(got, results[('cpu', False)])
+        np.testing.assert_allclose(results[('cpu', False)], expected, rtol=1e-6)
 
     def test_a_model_assigned_for_other_devices_is_refused(self):
         with tempfile.TemporaryDirectory() as d:

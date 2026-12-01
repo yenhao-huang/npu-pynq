@@ -148,15 +148,17 @@ one parameterized kernel that read its shape from a parameter block at
 `DATA_BASE` and split each task's B into segments (`seg` lines); format 3
 dropped the segments. Format 4 (issue #219) compiles one kernel per GEMM
 shape with the shape and offsets built in, so there is no parameter block and
-A starts at 0 of the data block. Formats 1 to 3 are not read any more:
-librv_npu_rt refuses them and asks for the model to be exported again.
+A starts at 0 of the data block. Format 5 (issue #228) adds `b_source` to
+each task. Formats 1 to 3 are not read any more: librv_npu_rt refuses them
+and asks for the model to be exported again; format 4 is still read, as
+format 5 with every `b_source` 0.
 
-### rv_programs.txt (format 4)
+### rv_programs.txt (format 5)
 
 ```
-rv-programs 4 <rows> <columns> <max_k> <kernel_count> <task_count>
+rv-programs 5 <rows> <columns> <max_k> <kernel_count> <task_count>
 kernel <index> <offset> <bin_bytes> <mem_bytes>
-task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes> <b_base> <weight_offset> <b_bytes>
+task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes> <b_base> <weight_offset> <b_bytes> <b_source>
 ```
 
 - One `kernel` line per kernel, `index` 0 to `kernel_count - 1` in order,
@@ -187,12 +189,18 @@ task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes> <b_ba
   once per delegate call, so the io buffer must hold the largest task's data
   block (`b_base + b_bytes`); the largest B of SmolLM2 (lm_head, 576 x 49152
   INT8) is about 27 MB.
+- `b_source`: where B comes from. 0: `weights.bin` at `weight_offset` (the
+  claim rule's weight form, packed at export). 1: the delegate's input
+  buffer, right after A, as a plain row-major INT8 K x N matrix (the claim
+  rule's dynamic form, both operands known only at run time, e.g. attention's
+  Q·Kᵀ and P·V); the driver packs it at every call into the same `pack_b`
+  layout at `b_base`, padding zeroed, and `weight_offset` is 0.
 
 ### rv_programs.json
 
 ```json
 {
-  "format": "rv-programs/4",
+  "format": "rv-programs/5",
   "march": "rv32imc", "mabi": "ilp32",
   "rows": 16, "columns": 16, "max_k": 256,
   "kernels": [
@@ -201,7 +209,7 @@ task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes> <b_ba
   ],
   "tasks": [
     {"id": 0, "kernel": 0, "m": 1, "n": 64, "k": 64, "tm": 1, "tn": 16, "tk": 64,
-     "jobs": 4, "weight_offset": 0, "a_base": 0, "a_bytes": 64, "c_base": 64,
+     "jobs": 4, "b_source": "weights", "weight_offset": 0, "a_base": 0, "a_bytes": 64, "c_base": 64,
      "c_bytes": 256, "b_base": 320, "b_bytes": 4096}
   ]
 }

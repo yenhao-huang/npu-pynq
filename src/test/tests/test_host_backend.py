@@ -153,6 +153,34 @@ class HostBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(DelegateError, 'bad kernel line'):
                 read_programs(root, 'risc_v_npu')
 
+    def test_b_from_the_input(self):
+        # b_source 1 (npu-programs 3, rv-programs 5): B follows A in the input
+        # buffer and weights.bin holds nothing for it.
+        shape = (16, 256, 64, 16, 16, 64)
+        plan = GemmPlan(*shape)
+        words = ' '.join(map(str, shape))
+        for device, lines in (('npu', ['npu-programs 3 16 16 256 0 1',
+                                       f'task 0 {words} 0 0 0 0 0 0 {plan.b_bytes} 1 0']),
+                              ('risc_v_npu', ['rv-programs 5 16 16 256 1 1', 'kernel 0 0 64 128',
+                                              f'task 0 0 {words} 0 0 0 0 0 {plan.b_bytes} 1'])):
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / TABLES[device][0]).write_text('\n'.join(lines) + '\n')
+                self.assertEqual([source for *_, source in read_programs(root, device)], [1])
+                (root / 'weights.bin').write_bytes(b'')
+                backend = HostBackend(root, device)
+                rng = np.random.default_rng(4)
+                for _ in range(2):
+                    a = rng.integers(-128, 128, (plan.m, plan.k), dtype=np.int8)
+                    b = rng.integers(-128, 128, (plan.k, plan.n), dtype=np.int8)
+                    packed = np.concatenate([a.ravel(), b.ravel()])
+                    out = np.zeros((plan.m, plan.n), np.int32)
+                    buffers = (ctypes.c_void_p * 2)(packed.ctypes.data, out.ctypes.data)
+                    fn = ctypes.cast(backend.execute, type(backend._fn))
+                    self.assertEqual(fn(0, buffers, 2), 0, backend.message)
+                    np.testing.assert_array_equal(out, a.astype(np.int32) @ b.astype(np.int32))
+                backend.close()
+
     def test_unpack_inverts_pack_b(self):
         plan = GemmPlan(5, 37, 513, 16, 16, 256)
         b = np.random.default_rng(2).integers(-128, 128, (plan.k, plan.n), dtype=np.int8)

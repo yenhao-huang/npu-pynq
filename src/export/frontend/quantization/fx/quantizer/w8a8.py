@@ -11,6 +11,9 @@ and returns the layer's QuantizedOp: the INT8 weight in the layout the
 Rewriter's integer form of the op reads ([K, N] for linear and conv2d, [V, H]
 for an embedding table), its scale and the layer's activation scale.
 
+Attention, W8A8's fourth op, has no weight, so this class has nothing for it:
+its scales go from the Calibrator straight into the plan (fx/quantizer/base.py).
+
 Overflow: the Rewriter's aten._int_mm accumulates |acc| <= K * 127 * 127, which
 stays below 2**31 while K is under about 133,000, so an INT32 accumulator
 cannot overflow or saturate.
@@ -54,11 +57,6 @@ class W8A8QuantizedLayer(QuantizedLayer):
         """aten.embedding: [V, H] float table -> [V, H] INT8 with one scale per row."""
         q = self._round(weight.detach().to(torch.float32), scales.weight_scale[:, None])
         return QuantizedOp(q, scales.weight_scale)
-
-    def check(self, kind: str, args: dict) -> None:
-        """Refuse a node W8A8 cannot compute."""
-        if kind == 'conv2d' and (args['groups'] != 1 or args['dilation'] != (1, 1)):
-            raise ValueError('w8a8 supports ungrouped, undilated convolutions only')
 
     @classmethod
     def _round(cls, w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

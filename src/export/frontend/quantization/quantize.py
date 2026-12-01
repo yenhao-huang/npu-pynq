@@ -3,29 +3,38 @@
     quantize({'decode': ep, 'prefill': ep}, 'w8a8', calibration={'prefill': [args, ...]})
 
 export_graph captures each entry point before any decomposition, so every op
-a scheme quantizes is still one node (aten.linear ...) whose weight is a
-get_attr of the unlifted module (``ep.module()``). The stage runs in three steps:
+a scheme quantizes is still one node of the unlifted module (``ep.module()``):
+aten.linear, aten.conv2d and aten.embedding read their weight through a
+get_attr; aten.scaled_dot_product_attention has no weight. The stage runs in
+three steps:
 
 1. calibrate (fx/calibrator.py): from the scheme's parameters, computes every
    layer's Scales: a weight scale per output channel, and, for the scheme's
-   calibrated_ops, an activation scale from the largest |input| seen while
-   each program named in ``calibration`` ran on its argument tuples, in float;
+   calibrated_ops, an activation scale per quantized input (attention's Q, K,
+   V) from the largest |value| seen while each program named in
+   ``calibration`` ran on its argument tuples, in float, and per activation an
+   op computes inside itself from its known bound (attention's softmax P);
 2. quantize (fx/quantizer/): Quantizer runs the scheme's QuantizedLayer
    (fx/quantizer/<scheme>.py) over every node of its ops (``schemes.py``): it
-   lays each weight out and rounds it with its scale, once per weight, and
+   lays each weight out and rounds it with its scale, once per weight (an op
+   without a weight, attention, keeps its Calibrator scales as they are), and
    returns the plan, layer key -> QuantizedOp;
-3. replace (fx/rewriter.py): in every program, quantize/dequantize go around
-   each of those nodes with its plan entry's tensors as buffers, then each op
-   becomes its integer form (aten._int_mm); the module is re-captured with
-   torch.export.
+3. replace (fx/rewriter.py): in every program, each of those nodes gets its
+   plan entry's tensors as buffers and quantize/dequantize around it, then
+   becomes its integer form (aten._int_mm; attention's two products per
+   head); the module is re-captured with torch.export.
 
 The three stages never import each other: they exchange plain data (the
 scales, the plan) through this module, and share only fx/utils/share.py.
+Each keeps to its job (docs/rules/filetree.md): every scale and statistic is
+the Calibrator's, the Quantizer only quantizes weights, and only the
+Rewriter changes the graph.
 
-Scales and quantized weights are kept per weight tensor, not per program:
-decode and prefill share every weight, so calibrating prefill alone gives
-decode the same activation scales, and giving both the same quantized tensors
-keeps to_mlir freezing one constant per weight.
+Scales and quantized weights are kept per layer, not per program: a layer
+with a weight is keyed by its weight tensor, attention by the module that
+calls it (fx/utils/share.py's layer_key). Decode and prefill share every
+layer, so calibrating prefill alone gives decode the same activation scales,
+and giving both the same tensors keeps to_mlir freezing one constant each.
 """
 
 from __future__ import annotations
@@ -36,6 +45,7 @@ from src.export.frontend.quantization.fx.calibrator import Calibrator
 from src.export.frontend.quantization.fx.quantizer.base import QuantizedLayer, Quantizer
 from src.export.frontend.quantization.fx.quantizer.w8a8 import W8A8QuantizedLayer
 from src.export.frontend.quantization.fx.rewriter import Rewriter
+from src.export.frontend.quantization.fx.utils.share import OPS
 from src.export.frontend.quantization.schemes import SCHEMES
 
 # Scheme name -> how it quantizes each op. Its parameters are schemes.SCHEMES.
@@ -57,6 +67,10 @@ def quantize(programs: dict[str, torch.export.ExportedProgram], scheme: str,
     spec = SCHEMES[scheme]
     if not set(spec['calibrated_ops']) <= set(spec['ops']):
         raise ValueError(f"{scheme}: calibrated_ops {spec['calibrated_ops']} must be among its ops {spec['ops']}")
+    uncalibrated = [op for op in spec['ops'] if not OPS[op].weight and op not in spec['calibrated_ops']]
+    if uncalibrated:
+        raise ValueError(f'{scheme}: {uncalibrated} have no weight, so all their scales are calibrated; '
+                         'list them in calibrated_ops too')
     scales = Calibrator(spec).run(programs, calibration or {})                     # 1. statistics -> scales
     plan = Quantizer(layer_class(), spec['ops'], scales).run(programs)             # 2. quantize weights with them
     return Rewriter(spec['ops'], plan, spec['activation_qmax']).run(programs)      # 3. replace nodes

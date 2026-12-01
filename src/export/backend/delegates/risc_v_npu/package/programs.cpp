@@ -5,10 +5,11 @@
 // compiled kernels and the table librv_npu_rt reads
 // (src/vendors/risc_v_npu/driver/rv_npu_rt/load.cpp).
 //
-// Format 4 (issue #219; format 3 had one parameterized kernel and a
-// parameter block): rv_programs.bin holds one kernel per GEMM shape (mlir/:
-// subgraph, tiling, pipeline, linalg_to_pynqo, pynqo_to_llvm); each task
-// names its kernel, and the table says where the driver stages its whole B.
+// Format 5 (issue #228; format 4 had no b_source, format 3 one
+// parameterized kernel and a parameter block): rv_programs.bin holds one
+// kernel per GEMM shape (mlir/: subgraph, tiling, pipeline, linalg_to_pynqo,
+// pynqo_to_llvm); each task names its kernel, and the table says where the
+// driver stages its whole B and where that B comes from.
 //
 //===----------------------------------------------------------------------===//
 
@@ -69,10 +70,11 @@ bool mlir::rvnpu::writePrograms(const std::string &dir, const Limits &limits,
   }
 
   // rv_programs.txt: the table librv_npu_rt reads, one record per line.
-  //   rv-programs 4 <rows> <columns> <max_k> <kernel_count> <task_count>
+  //   rv-programs 5 <rows> <columns> <max_k> <kernel_count> <task_count>
   //   kernel <index> <offset> <bin_bytes> <mem_bytes>            (index 0, 1, ...)
   //   task <id> <kernel> <m> <n> <k> <tm> <tn> <tk> <a_bytes> <c_base> <c_bytes>
-  //        <b_base> <weight_offset> <b_bytes>                   (one line; id 0, 1, ...)
+  //        <b_base> <weight_offset> <b_bytes> <b_source>        (one line; id 0, 1, ...)
+  // b_source: 0 B in weights.bin, 1 B in the input buffer after A (BSource).
   // offset: the image in rv_programs.bin (the images back to back, in index
   // order); bin_bytes: its size, a multiple of 8; mem_bytes: what it uses from
   // its load address. A is at 0 of the data block (no parameter block).
@@ -82,7 +84,7 @@ bool mlir::rvnpu::writePrograms(const std::string &dir, const Limits &limits,
       error = "cannot write rv_programs.txt: " + ec.message();
       return false;
     }
-    txt << "rv-programs 4 " << limits.rows << " " << limits.columns << " " << limits.maxK
+    txt << "rv-programs 5 " << limits.rows << " " << limits.columns << " " << limits.maxK
         << " " << kernels.size() << " " << programs.size() << "\n";
     for (size_t i = 0; i < kernels.size(); ++i)
       txt << "kernel " << i << " " << offsets[i] << " " << binBytes[i] << " "
@@ -91,7 +93,8 @@ bool mlir::rvnpu::writePrograms(const std::string &dir, const Limits &limits,
       txt << "task " << pr.id << " " << pr.kernel << " " << pr.plan.m << " " << pr.plan.n
           << " " << pr.plan.k << " " << pr.plan.tm << " " << pr.plan.tn << " " << pr.plan.tk
           << " " << pr.data.aBytes << " " << pr.data.cBase << " " << pr.data.cBytes << " "
-          << pr.data.bBase << " " << pr.weightOffset << " " << pr.data.bBytes << "\n";
+          << pr.data.bBase << " " << pr.weightOffset << " " << pr.data.bBytes << " "
+          << static_cast<int>(pr.bSource) << "\n";
   }
 
   llvm::raw_fd_ostream js(dir + "/rv_programs.json", ec, llvm::sys::fs::OF_Text);
@@ -106,7 +109,7 @@ bool mlir::rvnpu::writePrograms(const std::string &dir, const Limits &limits,
       first[pr.kernel] = &pr;
   llvm::json::OStream j(js, 1);
   j.object([&] {
-    j.attribute("format", "rv-programs/4");
+    j.attribute("format", "rv-programs/5");
     j.attribute("march", "rv32imc");
     j.attribute("mabi", "ilp32");
     j.attribute("rows", limits.rows);
@@ -141,6 +144,7 @@ bool mlir::rvnpu::writePrograms(const std::string &dir, const Limits &limits,
           j.attribute("tn", pr.plan.tn);
           j.attribute("tk", pr.plan.tk);
           j.attribute("jobs", pr.plan.jobs());
+          j.attribute("b_source", pr.bSource == BSource::Input ? "input" : "weights");
           j.attribute("weight_offset", pr.weightOffset);
           j.attribute("a_base", pr.data.aBase);
           j.attribute("a_bytes", pr.data.aBytes);

@@ -2,11 +2,16 @@
 //
 //   compile(ir/delegates/npu.mlir), one @npu_<id> function per delegate id,
 //   in id order (the NPU's program index):
-//     check   one argument (the activation), one claimable linalg.matmul on
-//             it, its result returned; M, K, N, the constant weight and
-//             tk = min(K, MAX_K) are read off that matmul (the NPU runs K in
-//             chunks of tk; libnpu_rt sums them into the M x N result)
-//     Pack    its weight as B tiles, into the arena
+//     check   one claimable linalg.matmul, its result returned, in one of
+//             the claim rule's two forms:
+//               weight   one argument (the activation) and a constant B
+//               dynamic  two arguments, A and B, both known at run time
+//             M, K, N and tk = min(K, MAX_K) are read off that matmul (the
+//             NPU runs K in chunks of tk; libnpu_rt sums them into the M x N
+//             result)
+//     Pack    the weight form's B as B tiles, into the arena; the dynamic
+//             form's B is packed by libnpu_rt at every call, from the input
+//             buffer (A, then B), into the same layout
 //     Encode  its ISA program over the whole B (no segments), ADDR_B
 //             relative to that block
 //   then programs.bin / programs.txt / programs.json
@@ -40,31 +45,38 @@ constexpr int kLayoutBTiles = 1;
 // Written by the middle end (middle-end/linalg/transforms/Passes.h).
 constexpr llvm::StringLiteral kDelegateIdAttr = "pynqo.delegate_id";
 
-// One claimed matmul, as the NPU runs it: lhs [m, k] @ weight [k, n] ->
-// [m, n], K in chunks of tk.
+// One claimed matmul, as the NPU runs it: lhs [m, k] @ B [k, n] -> [m, n],
+// K in chunks of tk. `weight` is B in the weight form, null in the dynamic
+// form.
 struct Gemm {
   linalg::MatmulOp matmul;
   arith::ConstantOp weight;
   int64_t m, k, n, tk;
 };
 
-// The subgraph the NPU runs: %y = linalg.matmul(%arg0, constant) into a zero
-// accumulator, returned. The activation is the delegate's only input.
-// npu::isClaimable checks static 2-D INT8 operands and a static 2-D INT32
-// accumulator; the shapes must also agree, and tk be positive.
+// The subgraph the NPU runs, returned: in the weight form
+// %y = linalg.matmul(%arg0, constant), in the dynamic form
+// %y = linalg.matmul(%arg0, %arg1), into a zero accumulator.
+// npu::isClaimableWeight / isClaimableDynamic check static 2-D INT8 operands
+// and a static 2-D INT32 accumulator; the shapes must also agree, and tk be
+// positive.
 FailureOr<Gemm> subgraph(func::FuncOp fn, int64_t maxK) {
   SmallVector<linalg::MatmulOp> matmuls;
   fn.walk([&](linalg::MatmulOp op) { matmuls.push_back(op); });
-  if (fn.isExternal() || fn.getNumArguments() != 1 || matmuls.size() != 1 ||
-      !npu::isClaimable(matmuls.front())) {
-    fn.emitError("an npu function must take one activation and hold one claimable linalg.matmul");
+  bool weight = matmuls.size() == 1 && npu::isClaimableWeight(matmuls.front());
+  bool dynamic = matmuls.size() == 1 && npu::isClaimableDynamic(matmuls.front());
+  if (fn.isExternal() || (!weight && !dynamic) ||
+      fn.getNumArguments() != (dynamic ? 2u : 1u)) {
+    fn.emitError("an npu function must hold one claimable linalg.matmul and take its "
+                 "activation, or A and B for a dynamic right operand");
     return failure();
   }
   linalg::MatmulOp matmul = matmuls.front();
   Operation *ret = fn.front().getTerminator();
-  if (matmul.getInputs()[0] != fn.getArgument(0) || ret->getNumOperands() != 1 ||
+  if (matmul.getInputs()[0] != fn.getArgument(0) ||
+      (dynamic && matmul.getInputs()[1] != fn.getArgument(1)) || ret->getNumOperands() != 1 ||
       ret->getOperand(0) != matmul->getResult(0)) {
-    fn.emitError("an npu function must return the matmul of its argument");
+    fn.emitError("an npu function must return the matmul of its arguments");
     return failure();
   }
   auto lhs = cast<RankedTensorType>(matmul.getInputs()[0].getType());
@@ -103,22 +115,29 @@ public:
       auto gemm = subgraph(fn, options.maxK);
       if (failed(gemm))
         return failure();
-      auto data = constantBytes(gemm->weight.getValue());
-      if (failed(data)) {
-        gemm->matmul.emitError("npu weight is not a dense constant");
-        return failure();
+      // The weight form's B sits in weights.bin at `offset`; the dynamic
+      // form's is the block libnpu_rt packs at every call (offset 0).
+      int64_t offset = 0;
+      if (gemm->weight) {
+        auto data = constantBytes(gemm->weight.getValue());
+        if (failed(data)) {
+          gemm->matmul.emitError("npu weight is not a dense constant");
+          return failure();
+        }
+        // The B layout depends only on (k, n, tk): pack with m = 1 once.
+        npu::GemmPlan layout = npu::GemmPlan::make(1, gemm->n, gemm->k, limits, gemm->tk);
+        std::vector<int8_t> tiles =
+            npu::packB(layout, reinterpret_cast<const int8_t *>(data->data()));
+        offset = arena.add(
+            gemm->weight.getValue().getAsOpaquePointer(), kLayoutBTiles,
+            llvm::ArrayRef<char>(reinterpret_cast<const char *>(tiles.data()), tiles.size()));
       }
-      // The B layout depends only on (k, n, tk): pack with m = 1 once.
-      npu::GemmPlan layout = npu::GemmPlan::make(1, gemm->n, gemm->k, limits, gemm->tk);
-      std::vector<int8_t> tiles =
-          npu::packB(layout, reinterpret_cast<const int8_t *>(data->data()));
-      int64_t offset = arena.add(
-          gemm->weight.getValue().getAsOpaquePointer(), kLayoutBTiles,
-          llvm::ArrayRef<char>(reinterpret_cast<const char *>(tiles.data()), tiles.size()));
       npu::GemmPlan plan =
           npu::GemmPlan::make(gemm->m, gemm->n, gemm->k, limits, gemm->tk);
       int64_t index = static_cast<int64_t>(programs.size());
-      programs.push_back(npu::encode(index, plan, offset, words));
+      npu::Program program = npu::encode(index, plan, offset, words);
+      program.bSource = gemm->weight ? npu::BSource::Weights : npu::BSource::Input;
+      programs.push_back(std::move(program));
       ids.push_back(id);
     }
     std::string error;
