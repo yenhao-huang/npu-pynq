@@ -306,6 +306,20 @@ class QuantizedGraphTest(unittest.TestCase):
             quantize({'forward': torch.export.export(net, (torch.zeros(1, 16),), strict=False)}, 'w8a8')
 
 
+class LoweringLimitTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE_TORCH, 'torch is required')
+    def test_a_grouped_convolution_is_refused_by_the_rewriter(self):
+        import torch
+        from src.export.frontend.quantization import quantize
+
+        net = torch.nn.Conv2d(4, 4, 3, groups=2).eval()
+        x = torch.randn(1, 4, 6, 6)
+        with torch.no_grad():
+            programs = {'forward': torch.export.export(net, (x,), strict=False)}
+        with self.assertRaisesRegex(ValueError, 'ungrouped'):
+            quantize(programs, 'w8a8', {'forward': [(x,)]})
+
+
 def targets(ep):
     """op name -> how many call_function nodes of ``ep`` call it."""
     import collections

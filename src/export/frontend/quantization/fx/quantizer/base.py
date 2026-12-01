@@ -1,20 +1,23 @@
 """QuantizedLayer, what a scheme implements, and Quantizer, the loop every scheme shares.
 
-Quantization only: the scales come from the Calibrator. A scheme subclasses
-QuantizedLayer in fx/quantizer/<scheme>.py and overrides one method per op it
-supports, named after the op: (float weight, its Scales) -> the layer's
-QuantizedOp: the weight laid out for the op and rounded with the given scale,
-and the scales the Rewriter puts in the graph. An op without a weight
-(attention) gets None for the weight and returns only scales.
-``check`` is an optional hook that refuses a node. Quantizer runs a
-QuantizedLayer over every program and returns the plan.
+Weight quantization only: every scale comes from the Calibrator, and graph
+surgery is the Rewriter's (docs/rules/filetree.md). A scheme subclasses
+QuantizedLayer in fx/quantizer/<scheme>.py and overrides one method per op
+with a weight it supports, named after the op: (float weight, its Scales) ->
+the layer's QuantizedOp: the weight laid out for the op and rounded with the
+given scale, and the scales the Rewriter puts in the graph. An op without a
+weight (attention) has nothing to quantize: Quantizer puts its Calibrator
+scales in the plan as they are, without the scheme. ``check`` is an
+optional hook that refuses a weight the scheme cannot quantize; a node the
+Rewriter's integer form cannot compute is refused there. Quantizer runs a QuantizedLayer over every
+program and returns the plan.
 """
 
 from __future__ import annotations
 
 import torch
 
-from src.export.frontend.quantization.fx.utils.share import QuantizedOp, Scales, layer_key, layer_name, parse, select, weight_of
+from src.export.frontend.quantization.fx.utils.share import OPS, QuantizedOp, Scales, layer_key, layer_name, parse, select, weight_of
 
 
 class QuantizedLayer:
@@ -29,19 +32,16 @@ class QuantizedLayer:
     def embedding(self, weight: torch.Tensor, scales: Scales) -> QuantizedOp:
         raise NotImplementedError('embedding')
 
-    def attention(self, weight: None, scales: Scales) -> QuantizedOp:
-        raise NotImplementedError('attention')
-
     def check(self, kind: str, args: dict) -> None:
-        """Refuse a node the scheme cannot compute. Accepts everything unless overridden."""
+        """Refuse a weight the scheme cannot quantize. Accepts everything unless overridden."""
 
 
 class Quantizer:
     """Runs a scheme's QuantizedLayer over every program: checks each node, quantizes each layer once."""
 
     def __init__(self, layer: QuantizedLayer, ops, scales: dict[tuple, Scales]) -> None:
-        missing = [op for op in ops
-                   if getattr(type(layer), op, None) is getattr(QuantizedLayer, op, object())]
+        missing = [op for op in ops if OPS[op].weight
+                   and getattr(type(layer), op, None) is getattr(QuantizedLayer, op, object())]
         if missing:
             raise ValueError(f'{type(layer).__name__} has no method for op(s) {missing}')
         self.layer = layer
@@ -65,6 +65,9 @@ class Quantizer:
                 if key not in self.scales:
                     raise KeyError(f'no Scales for {kind} layer {layer_name(kind, args)}; '
                                    'the Calibrator must cover every layer the Quantizer quantizes')
-                weight = weight_of(gm, kind, args)
-                plan[key] = getattr(self.layer, kind)(weight, self.scales[key])
+                weight, scales = weight_of(gm, kind, args), self.scales[key]
+                if weight is None:
+                    plan[key] = QuantizedOp(None, None, scales.activation_scale)
+                else:
+                    plan[key] = getattr(self.layer, kind)(weight, scales)
         return plan

@@ -78,19 +78,28 @@ class AtenOp(NamedTuple):
     parse: Callable[[fx.Node], dict]    # the node -> its arguments by name; 'weight' is the get_attr
                                         # node of an op with a weight, 'module' (_module) names the
                                         # layer of one without
-    inputs: tuple[str, ...] = ()        # the activation arguments a calibrated op quantizes, in the
-                                        # order of its Scales.activation_scale
+    inputs: tuple[str, ...] = ()        # the activation arguments a calibrated op quantizes; the
+                                        # Calibrator measures each
     weight: bool = True                 # whether the op reads a weight
-    scales: tuple[str, ...] = ()        # an op without a weight: the names of its QuantizedOp's
-                                        # activation scales, in order, which the Rewriter's rule reads
+    bounds: tuple[tuple[str, float], ...] = ()
+                                        # activations the op computes inside itself (not in the
+                                        # float graph) and quantizes, each with the bound on its
+                                        # |value|, which the Calibrator takes as its amax
+
+    @property
+    def scales(self) -> tuple[str, ...]:
+        """The names of an op's activation scales, in order: its inputs, then its bounded
+        activations. For an op without a weight, the buffers its Rewriter rule reads."""
+        return self.inputs + tuple(name for name, _ in self.bounds)
 
 
 OPS = {
     'linear': AtenOp(aten.linear.default, _linear, ('x',)),
     'conv2d': AtenOp(aten.conv2d.default, _conv2d, ('x',)),
     'embedding': AtenOp(aten.embedding.default, _embedding),
+    # P = softmax(Q·Kᵀ * scale + mask) is a probability: |P| <= 1.
     'attention': AtenOp(aten.scaled_dot_product_attention.default, _attention, ('q', 'k', 'v'),
-                        weight=False, scales=('q', 'k', 'v', 'p')),
+                        weight=False, bounds=(('p', 1.0),)),
 }
 # A node's target -> its op name in OPS.
 OP_NAMES = {op.target: name for name, op in OPS.items()}
@@ -100,9 +109,11 @@ class Scales(NamedTuple):
     """One layer's scales, as the Calibrator computes them and a QuantizedLayer uses them."""
     weight_scale: torch.Tensor | None              # [N] float32, one per output channel (per row for a
                                                    # table); None for an op without a weight
-    activation_scale: torch.Tensor | None = None   # float32, one per OPS[kind].inputs ([1] for linear and
-                                                   # conv2d, [3] for attention's Q, K, V); None when the
-                                                   # inputs are not quantized
+    activation_scale: torch.Tensor | tuple[torch.Tensor, ...] | None = None
+                                                   # [1] float32 for linear and conv2d; for an op without
+                                                   # a weight, one [1] tensor per OPS[kind].scales
+                                                   # (attention: Q, K, V, P), which the plan takes as it
+                                                   # is; None when the inputs are not quantized
 
 
 class QuantizedOp(NamedTuple):

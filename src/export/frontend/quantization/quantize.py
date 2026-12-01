@@ -12,12 +12,13 @@ three steps:
    layer's Scales: a weight scale per output channel, and, for the scheme's
    calibrated_ops, an activation scale per quantized input (attention's Q, K,
    V) from the largest |value| seen while each program named in
-   ``calibration`` ran on its argument tuples, in float;
+   ``calibration`` ran on its argument tuples, in float, and per activation an
+   op computes inside itself from its known bound (attention's softmax P);
 2. quantize (fx/quantizer/): Quantizer runs the scheme's QuantizedLayer
    (fx/quantizer/<scheme>.py) over every node of its ops (``schemes.py``): it
-   lays each weight out and rounds it with its scale, once per layer (for
-   attention it only sets out the scales), and returns the plan, layer key ->
-   QuantizedOp;
+   lays each weight out and rounds it with its scale, once per weight (an op
+   without a weight, attention, keeps its Calibrator scales as they are), and
+   returns the plan, layer key -> QuantizedOp;
 3. replace (fx/rewriter.py): in every program, each of those nodes gets its
    plan entry's tensors as buffers and quantize/dequantize around it, then
    becomes its integer form (aten._int_mm; attention's two products per
@@ -25,6 +26,9 @@ three steps:
 
 The three stages never import each other: they exchange plain data (the
 scales, the plan) through this module, and share only fx/utils/share.py.
+Each keeps to its job (docs/rules/filetree.md): every scale and statistic is
+the Calibrator's, the Quantizer only quantizes weights, and only the
+Rewriter changes the graph.
 
 Scales and quantized weights are kept per layer, not per program: a layer
 with a weight is keyed by its weight tensor, attention by the module that
@@ -41,6 +45,7 @@ from src.export.frontend.quantization.fx.calibrator import Calibrator
 from src.export.frontend.quantization.fx.quantizer.base import QuantizedLayer, Quantizer
 from src.export.frontend.quantization.fx.quantizer.w8a8 import W8A8QuantizedLayer
 from src.export.frontend.quantization.fx.rewriter import Rewriter
+from src.export.frontend.quantization.fx.utils.share import OPS
 from src.export.frontend.quantization.schemes import SCHEMES
 
 # Scheme name -> how it quantizes each op. Its parameters are schemes.SCHEMES.
@@ -62,6 +67,10 @@ def quantize(programs: dict[str, torch.export.ExportedProgram], scheme: str,
     spec = SCHEMES[scheme]
     if not set(spec['calibrated_ops']) <= set(spec['ops']):
         raise ValueError(f"{scheme}: calibrated_ops {spec['calibrated_ops']} must be among its ops {spec['ops']}")
+    uncalibrated = [op for op in spec['ops'] if not OPS[op].weight and op not in spec['calibrated_ops']]
+    if uncalibrated:
+        raise ValueError(f'{scheme}: {uncalibrated} have no weight, so all their scales are calibrated; '
+                         'list them in calibrated_ops too')
     scales = Calibrator(spec).run(programs, calibration or {})                     # 1. statistics -> scales
     plan = Quantizer(layer_class(), spec['ops'], scales).run(programs)             # 2. quantize weights with them
     return Rewriter(spec['ops'], plan, spec['activation_qmax']).run(programs)      # 3. replace nodes

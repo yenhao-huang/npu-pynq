@@ -217,6 +217,27 @@ class AttentionQuantTest(unittest.TestCase):
                     got, exact = ep.module()(x).numpy(), net(x).numpy()
                 self.assertLess(np.abs(got - exact).max(), 0.1 * np.abs(exact).max())
 
+    def test_the_calibrator_sets_every_attention_scale(self):
+        # Q, K, V measured, P from its bound (1): all four are the Calibrator's, and the
+        # plan carries them as they are; the scheme's quantizer has nothing for attention.
+        import torch
+        from src.export.frontend.quantization.fx.calibrator import Calibrator
+        from src.export.frontend.quantization.fx.quantizer.base import Quantizer
+        from src.export.frontend.quantization.fx.quantizer.w8a8 import W8A8QuantizedLayer
+        from src.export.frontend.quantization.schemes import W8A8
+
+        calibration = calibration_inputs()
+        with torch.no_grad():
+            programs = {'forward': torch.export.export(gqa(), (calibration[0],), strict=False)}
+        scales = Calibrator(W8A8).run(programs, {'forward': [(x,) for x in calibration]})
+        (key, attention), = [(k, v) for k, v in scales.items() if k[0] == 'attention']
+        self.assertIsNone(attention.weight_scale)
+        self.assertEqual(len(attention.activation_scale), 4)
+        self.assertEqual(float(attention.activation_scale[3]), float(torch.tensor([1.0]) / 127))
+        plan = Quantizer(W8A8QuantizedLayer(), W8A8['ops'], scales).run(programs)
+        self.assertIs(plan[key].activation_scale, attention.activation_scale)
+        self.assertFalse(hasattr(W8A8QuantizedLayer, 'attention'))
+
     def test_dropout_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'dropout'):
             quantized(attention('dropout'), calibration_inputs())

@@ -22,11 +22,14 @@ scheme; a scheme that needs another lowering adds its rule here):
                 float bias added after the dequantize, the result reshaped back
     conv2d      pad + im2col in (ky, kx, c) order before the quantize (the order
                 the quantizer lays the conv weight out in), aten._int_mm, the
-                float bias added after the dequantize, the result back to NCHW
+                float bias added after the dequantize, the result back to NCHW;
+                ungrouped and undilated only
     embedding   no activation quantization, so pass b only swapped in the INT8
                 table; the lookup becomes rows of that table times their row
                 scale
-    attention   Q·Kᵀ and P·V as per-head INT8 GEMMs of two activations, with
+    attention   Q·Kᵀ and P·V as per-head INT8 GEMMs of two activations (aten._int_mm
+                whose right operand is known only at run time: the claim rule's
+                dynamic form, delegates/<device>/allow_op.h), with
                 the scales of OPS['attention'].scales as buffers
                 <module path>_attention_<i>_{q,k,v,p}_scale:
 
@@ -48,11 +51,13 @@ scheme; a scheme that needs another lowering adds its rule here):
                 (unsqueeze(x, 2) -> expand -> reshape to H heads), the rule
                 reads x, so each K/V head is quantized and transposed once.
                 The mask is additive or boolean, broadcast to [1, H, T, S];
-                is_causal is the lower-triangular boolean mask. Batch 1
+                is_causal is the lower-triangular boolean mask. Batch 1, no
+                dropout
 
 The layout steps are the ``_rows`` ... ``_int8_attention`` functions below, which the
-re-export traces into ATen ops. The Rewriter decides no number: the tensors are
-the plan's, and qmax (for quantize_per_tensor) is the scheme's.
+re-export traces into ATen ops. The Rewriter decides no quantization number:
+the tensors are the plan's, and qmax (for quantize_per_tensor) is the scheme's
+(attention's softmax scale, 1 / sqrt(head_dim) by default, is SDPA's own).
 """
 
 from __future__ import annotations
@@ -155,6 +160,9 @@ class Rewriter:
             if kind == 'linear':
                 rows, back = (_rows, (x, k)), (_unrows, (x, n))
             else:
+                if args['groups'] != 1 or args['dilation'] != (1, 1):
+                    raise ValueError(f'{layer_name(kind, args)}: INT8 conv2d supports ungrouped, '
+                                     'undilated convolutions only')
                 layout = (entry['shape'][2:], args['stride'], args['padding'])
                 rows, back = (_im2col, (x, *layout)), (_col2im, (x, *layout, n))
             with graph.inserting_before(quantize):
@@ -177,6 +185,8 @@ class Rewriter:
         buffers the Q, K, V and P scales (OPS['attention'].scales)."""
         graph, node, args = self.gm.graph, entry['node'], entry['args']
         name = layer_name(entry['kind'], args)
+        if args['dropout_p']:
+            raise ValueError(f'{name}: INT8 attention takes no dropout')
         q = args['q'].meta['val']
         if q.dim() != 4 or q.shape[0] != 1:
             raise ValueError(f'{name}: INT8 attention expects Q as [1, heads, tokens, head_dim]')

@@ -266,7 +266,8 @@ config (`examples/<demo>/export.yml`): `frontend/load/` builds the float model w
 framework; `frontend/export_graph/` captures it with `torch.export`, one
 undecomposed ExportedProgram per entry point; `frontend/quantization/`
 quantizes the captured graphs, today with FX (`quantization/fx/`: a calibrator, a scheme's quantizer and a rewriter) that rewrites each
-`aten.linear`, `aten.conv2d` and `aten.embedding`; `frontend/to_mlir/`
+`aten.linear`, `aten.conv2d`, `aten.embedding` and
+`aten.scaled_dot_product_attention`; `frontend/to_mlir/`
 decomposes them and imports them into the torch dialect with torch-mlir; `middle-end/` (`pynqo-middle-end`, C++ against LLVM 22 and a pinned
 torch-mlir it builds from source) rewrites layers while they are recognisable,
 lowers them to linalg with torch-mlir's pipelines, assigns operations to the
@@ -502,6 +503,28 @@ runs in CI.
 direction, saturation bounds, accumulator width and overflow behaviour. When
 `src/deprecate/jit/export/` starts depending on it, promote it to `src/deprecate/jit/model/` rather than
 letting production code import from a test directory.
+
+The quantization front end (`src/export/frontend/quantization/fx/`) keeps
+one job per stage, and code goes to the stage whose job it is:
+
+- `calibrator.py` computes every scale and statistic: weight scales,
+  activation scales from the largest values seen on the calibration inputs,
+  and the scale of an activation an op computes inside itself from its known
+  bound (attention's softmax P). Any number a later stage uses is decided
+  here, from the statistics and the scheme's parameters.
+- `quantizer/` only quantizes weights: it lays each weight out for its op and
+  rounds it with the Calibrator's scale, and may refuse a weight it cannot
+  quantize. It decides no scale and does not touch the graph. An op without a weight has nothing here; its scales pass
+  into the plan unchanged.
+- `rewriter.py` only changes the computation graph: it puts the plan's tensors
+  in as buffers, inserts quantize and dequantize, and lowers each op to its
+  integer form. It decides no quantization number (the scales are the
+  plan's, qmax the scheme's), and a limit of a lowering (an argument the
+  integer form cannot compute, such as a grouped convolution or dropout) is
+  refused here.
+
+What the stages share (the ATen op table, the layer key, the data they pass)
+lives in `fx/utils/share.py`; the stages never import each other.
 
 `src/test/waves/` and `src/test/build/` are generated. Only
 `src/test/waves/.gitkeep` is tracked.

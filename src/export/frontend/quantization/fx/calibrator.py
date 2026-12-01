@@ -9,12 +9,23 @@ the two granularities) it computes, per layer key, a Scales:
                        an embedding table [V, H]); no calibration data needed;
                        None for an op without a weight (attention)
     activation_scale   per_tensor, for the scheme's calibrated_ops only: per
-                       activation input the op quantizes (OPS[kind].inputs: x
-                       of linear and conv2d; q, k, v of attention),
-                       max(amax, eps) / activation_qmax, amax the largest |value|
-                       of that input seen while the float programs ran on the
-                       calibration inputs (torch.fx.Interpreter); one float32
-                       tensor, [1] for linear and conv2d, [3] for attention
+                       activation the op quantizes (OPS[kind].scales),
+                       max(amax, eps) / activation_qmax, amax
+                         - for an input (OPS[kind].inputs: x of linear and
+                           conv2d; q, k, v of attention), the largest |value|
+                           seen while the float programs ran on the
+                           calibration inputs (torch.fx.Interpreter);
+                         - for an activation the op computes inside itself
+                           (OPS[kind].bounds: attention's softmax P), the bound
+                           on its |value| (1), since the float graph never
+                           holds it;
+                       [1] float32 for linear and conv2d, and for an op
+                       without a weight a tuple of [1] tensors (attention's Q,
+                       K, V, P)
+
+Every number the later stages use is decided here, from statistics and the
+scheme: the Quantizer only rounds weights with these scales, the Rewriter
+only puts them in the graph (docs/rules/filetree.md).
 
 Statistics are keyed by layer (``layer_key``): a layer with a weight by where
 the weight's data lives, attention by the module that calls it. Every program
@@ -61,7 +72,9 @@ class Calibrator:
                     if key not in self.amax:
                         raise ValueError(f'no calibration statistics for {kind} layer {layer_name(kind, args)}; '
                                          f"{scheme['name']} needs calibration inputs that reach every layer")
-                    activation = torch.cat([self.activation_scale(a) for a in self.amax[key]])
+                    amax = self.amax[key] + [bound for _, bound in OPS[kind].bounds]
+                    parts = [self.activation_scale(a) for a in amax]          # per OPS[kind].scales
+                    activation = torch.cat(parts) if OPS[kind].weight else tuple(parts)
                 weight = weight_of(gm, kind, args)
                 scales[key] = Scales(None if weight is None else self.weight_scale(weight), activation)
         return scales
