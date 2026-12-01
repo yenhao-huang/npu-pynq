@@ -4,7 +4,8 @@ Quantization only: the scales come from the Calibrator. A scheme subclasses
 QuantizedLayer in fx/quantizer/<scheme>.py and overrides one method per op it
 supports, named after the op: (float weight, its Scales) -> the layer's
 QuantizedOp: the weight laid out for the op and rounded with the given scale,
-and the scales the Rewriter puts in the graph.
+and the scales the Rewriter puts in the graph. An op without a weight
+(attention) gets None for the weight and returns only scales.
 ``check`` is an optional hook that refuses a node. Quantizer runs a
 QuantizedLayer over every program and returns the plan.
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 import torch
 
-from src.export.frontend.quantization.fx.utils.share import QuantizedOp, Scales, attr, layer_key, parse, select
+from src.export.frontend.quantization.fx.utils.share import QuantizedOp, Scales, layer_key, layer_name, parse, select, weight_of
 
 
 class QuantizedLayer:
@@ -27,6 +28,9 @@ class QuantizedLayer:
 
     def embedding(self, weight: torch.Tensor, scales: Scales) -> QuantizedOp:
         raise NotImplementedError('embedding')
+
+    def attention(self, weight: None, scales: Scales) -> QuantizedOp:
+        raise NotImplementedError('attention')
 
     def check(self, kind: str, args: dict) -> None:
         """Refuse a node the scheme cannot compute. Accepts everything unless overridden."""
@@ -58,9 +62,9 @@ class Quantizer:
                 key = layer_key(gm, kind, args)
                 if key in plan:
                     continue
-                name = args['weight'].target
                 if key not in self.scales:
-                    raise KeyError(f'no Scales for {kind} weight {name}; '
+                    raise KeyError(f'no Scales for {kind} layer {layer_name(kind, args)}; '
                                    'the Calibrator must cover every layer the Quantizer quantizes')
-                plan[key] = getattr(self.layer, kind)(attr(gm, name), self.scales[key])
+                weight = weight_of(gm, kind, args)
+                plan[key] = getattr(self.layer, kind)(weight, self.scales[key])
         return plan

@@ -1,4 +1,4 @@
-"""w8a8_attn (fx/attention.py): attention's Q·Kᵀ and P·V as per-head INT8 GEMMs.
+"""w8a8's attention (fx/rewriter.py's attention rule): Q·Kᵀ and P·V as per-head INT8 GEMMs.
 
 A small grouped-query attention, written as SmolLM2's export writes it
 (repeat_kv's unsqueeze -> expand -> reshape, an additive mask, then
@@ -53,13 +53,89 @@ def gqa():
     return Gqa().eval()
 
 
+ATTENTION_FORMS = ('heads', 'enable_gqa', 'is_causal', 'bool_mask')
+
+
+def attention(form):
+    """x [TOKENS, 64] -> attention, one form of the node per ``form``:
+
+    heads       as many K/V heads as query heads, an additive mask
+    enable_gqa  2 K/V heads passed as they are, enable_gqa=True
+    is_causal   is_causal=True, no mask
+    bool_mask   a boolean mask
+    dropout     dropout_p=0.1, which w8a8 refuses
+    """
+    import torch
+    from torch import nn
+
+    class Attention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            g = torch.Generator().manual_seed(21)
+            kv = KV_HEADS if form == 'enable_gqa' else HEADS
+            self.register_buffer('wq', torch.randn(64, HEADS * DIM, generator=g) * 0.3)
+            self.register_buffer('cache_k', torch.randn(1, kv, SLOTS, DIM, generator=g))
+            self.register_buffer('cache_v', torch.randn(1, kv, SLOTS, DIM, generator=g))
+            visible = torch.arange(SLOTS).view(1, -1) <= (torch.arange(TOKENS) + 3).view(-1, 1)
+            self.register_buffer('visible', visible.view(1, 1, TOKENS, SLOTS))
+
+        def forward(self, x):
+            q = (x @ self.wq).view(1, TOKENS, HEADS, DIM).transpose(1, 2)
+            k = self.cache_k + x[:, :DIM].mean() * 0.1
+            v = self.cache_v * (1.0 + x[:, DIM:2 * DIM].mean() * 0.1)
+            sdpa = torch.nn.functional.scaled_dot_product_attention
+            if form == 'heads':
+                return sdpa(q, k, v, torch.where(self.visible, 0.0, float('-inf')))
+            if form == 'enable_gqa':
+                return sdpa(q, k, v, torch.where(self.visible, 0.0, float('-inf')), enable_gqa=True)
+            if form == 'is_causal':
+                return sdpa(q, k, v, is_causal=True)
+            if form == 'bool_mask':
+                return sdpa(q, k, v, self.visible)
+            return sdpa(q, k, v, dropout_p=0.1)
+
+    return Attention().eval()
+
+
+def Two():
+    """Two attention layers, ``first`` and ``second``, each its own module."""
+    from torch import nn
+
+    class Two(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first, self.second = attention('heads'), attention('heads')
+            self.second.wq.mul_(3.0)       # so the two layers' Q scales differ
+
+        def forward(self, x):
+            return self.second(x) + self.first(x)
+
+    return Two()
+
+
+def Calls(two, which):
+    """A program over ``two`` (held as ``model``, as export_llm holds the model): both layers,
+    or the second alone."""
+    from torch import nn
+
+    class Calls(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = two
+
+        def forward(self, x):
+            return self.model(x) if which == 'both' else self.model.second(x)
+
+    return Calls().eval()
+
+
 def quantized(net, calibration):
     import torch
     from src.export.frontend.quantization import quantize
 
     with torch.no_grad():
         programs = {'forward': torch.export.export(net, (calibration[0],), strict=False)}
-    return quantize(programs, 'w8a8_attn', {'forward': [(x,) for x in calibration]})['forward']
+    return quantize(programs, 'w8a8', {'forward': [(x,) for x in calibration]})['forward']
 
 
 def calibration_inputs():
@@ -70,7 +146,7 @@ def calibration_inputs():
 
 
 def reference(net, x, scales):
-    """The INT8 arithmetic of fx/attention.py in numpy (float32), from the float module's Q, K, V."""
+    """The INT8 arithmetic of fx/rewriter.py's attention rule in numpy (float32), from the float module's Q, K, V."""
     import torch
 
     with torch.no_grad():
@@ -98,8 +174,6 @@ def reference(net, x, scales):
 @unittest.skipUnless(HAVE_TOOLS, 'torch and torch-mlir are required')
 class AttentionQuantTest(unittest.TestCase):
     def test_attention_becomes_int8_gemms_on_the_kv_heads(self):
-        import torch
-
         ep = quantized(gqa(), calibration_inputs())
         targets = [str(n.target) for n in ep.graph.nodes if n.op == 'call_function']
         self.assertNotIn('aten.scaled_dot_product_attention.default', targets)
@@ -108,10 +182,9 @@ class AttentionQuantTest(unittest.TestCase):
         self.assertEqual(targets.count('aten._int_mm.default'), 2 * HEADS)
         self.assertEqual(targets.count('quant.quantize_per_tensor.default'), 4)
         self.assertNotIn('aten.expand.default', targets)
-        # Q, K, V scales for the one layer, and the fixed P scale.
+        # Q, K, V and P scales for the one layer.
         self.assertEqual(sorted(name for name, _ in ep.module().named_buffers() if name.startswith('attention_')),
-                         ['attention_0_k_scale', 'attention_0_q_scale', 'attention_0_v_scale', 'attention_p_scale'])
-        del torch
+                         ['attention_0_k_scale', 'attention_0_p_scale', 'attention_0_q_scale', 'attention_0_v_scale'])
 
     def test_the_numbers_are_the_int8_arithmetic(self):
         import torch
@@ -127,6 +200,45 @@ class AttentionQuantTest(unittest.TestCase):
         np.testing.assert_allclose(got, reference(net, x, scales), rtol=1e-5, atol=1e-5)
         # INT8 attention stays close to the float one.
         self.assertLess(np.abs(got - exact).max(), 0.1 * np.abs(exact).max())
+
+    def test_every_form_of_the_node_becomes_int8_gemms(self):
+        import torch
+
+        x = torch.randn(TOKENS, 64, generator=torch.Generator().manual_seed(15))
+        for form in ATTENTION_FORMS:
+            with self.subTest(form=form):
+                net = attention(form)
+                ep = quantized(net, calibration_inputs())
+                targets = [str(n.target) for n in ep.graph.nodes if n.op == 'call_function']
+                self.assertNotIn('aten.scaled_dot_product_attention.default', targets)
+                self.assertEqual(targets.count('aten._int_mm.default'), 2 * HEADS)
+                self.assertEqual(targets.count('quant.quantize_per_tensor.default'), 4)
+                with torch.no_grad():
+                    got, exact = ep.module()(x).numpy(), net(x).numpy()
+                self.assertLess(np.abs(got - exact).max(), 0.1 * np.abs(exact).max())
+
+    def test_dropout_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'dropout'):
+            quantized(attention('dropout'), calibration_inputs())
+
+    def test_a_layer_is_keyed_by_the_module_that_calls_it(self):
+        # A program that calls only the second of two attention layers gets that layer's
+        # scales, calibrated on the program that calls both.
+        import torch
+        from src.export.frontend.quantization import quantize
+
+        two = Two().eval()
+        calibration = calibration_inputs()
+        with torch.no_grad():
+            programs = {'both': torch.export.export(Calls(two, 'both'), (calibration[0],), strict=False),
+                        'second': torch.export.export(Calls(two, 'second'), (calibration[0],), strict=False)}
+        out = quantize(programs, 'w8a8', {'both': [(x,) for x in calibration]})
+        both, second = out['both'].module(), out['second'].module()
+        names = sorted(n for n, _ in second.named_buffers() if n.endswith('_scale') and 'attention' in n)
+        self.assertEqual(names, [f'model_second_attention_0_{p}_scale' for p in 'kpqv'])
+        for name in names:
+            self.assertEqual(float(getattr(second, name)), float(getattr(both, name)))
+        self.assertNotEqual(float(both.model_first_attention_0_q_scale), float(both.model_second_attention_0_q_scale))
 
     @unittest.skipUnless(tool_is_built() and tool_is_built(pipeline.backend_tool())
                          and sys.platform.startswith('linux'), 'the export tools and Linux are required')

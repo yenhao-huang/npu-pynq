@@ -8,4 +8,4 @@ Copied from src/vendors/npu_pynq/spec/quant.py: the CVA6 build has the same
 matrix core, so it accepts the same schemes (plan 2026-1112-003 section 6.2).
 """
 
-ACCEPTED_SCHEMES = ('w8a8', 'w4a8', 'w8a8_attn')
+ACCEPTED_SCHEMES = ('w8a8', 'w4a8')

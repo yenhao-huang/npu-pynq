@@ -11,6 +11,13 @@ and returns the layer's QuantizedOp: the INT8 weight in the layout the
 Rewriter's integer form of the op reads ([K, N] for linear and conv2d, [V, H]
 for an embedding table), its scale and the layer's activation scale.
 
+Attention has no weight: its two products, Q·Kᵀ and P·V, multiply two
+activations. Q, K and V take the calibrated scales; P, a softmax row in
+[0, 1], the fixed scale 1 / activation_qmax. The Rewriter runs each product
+per head as aten._int_mm, an INT8 x INT8 -> INT32 GEMM whose right operand is
+known only at run time (the claim rule's dynamic form,
+delegates/<device>/allow_op.h).
+
 Overflow: the Rewriter's aten._int_mm accumulates |acc| <= K * 127 * 127, which
 stays below 2**31 while K is under about 133,000, so an INT32 accumulator
 cannot overflow or saturate.
@@ -28,9 +35,10 @@ from src.export.frontend.quantization.schemes import W8A8
 
 
 class W8A8QuantizedLayer(QuantizedLayer):
-    """W8A8's weight layouts and rounding: per-channel INT8 weights."""
+    """W8A8's weight layouts and rounding (per-channel INT8 weights) and its attention scales."""
 
     WEIGHT_QMAX = W8A8['weight_qmax']
+    ACTIVATION_QMAX = W8A8['activation_qmax']
 
     # --- the ops ----------------------------------------------------------------
 
@@ -55,10 +63,20 @@ class W8A8QuantizedLayer(QuantizedLayer):
         q = self._round(weight.detach().to(torch.float32), scales.weight_scale[:, None])
         return QuantizedOp(q, scales.weight_scale)
 
+    def attention(self, weight: None, scales: Scales) -> QuantizedOp:
+        """aten.scaled_dot_product_attention: no weight; four [1] activation scales in
+        OPS['attention'].scales order: Q, K, V (calibrated, [3] in ``scales``) and P (a softmax
+        row in [0, 1]: 1 / activation_qmax)."""
+        q, k, v = (s.clone() for s in scales.activation_scale.split(1))
+        p = torch.tensor([1.0 / self.ACTIVATION_QMAX], dtype=torch.float32)
+        return QuantizedOp(None, None, (q, k, v, p))
+
     def check(self, kind: str, args: dict) -> None:
         """Refuse a node W8A8 cannot compute."""
         if kind == 'conv2d' and (args['groups'] != 1 or args['dilation'] != (1, 1)):
             raise ValueError('w8a8 supports ungrouped, undilated convolutions only')
+        if kind == 'attention' and args['dropout_p']:
+            raise ValueError('w8a8 attention takes no dropout')
 
     @classmethod
     def _round(cls, w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
