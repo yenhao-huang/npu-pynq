@@ -209,8 +209,8 @@ class FuseConvBatchNormTest(unittest.TestCase):
 # One W8A8 linear layer after the torch-dialect rewrites: the ATen ops the eager
 # quant.quantize_per_tensor and quant.dequantize compute, in their order.
 W8A8_LINEAR_OPS = ['view',
-                   # quantize_per_tensor
-                   'reciprocal', 'mul.Scalar', 'mul.Tensor', 'round', 'clamp', '_to_copy',
+                   # quantize_per_tensor (without the exact multiply by 1.0)
+                   'reciprocal', 'mul.Tensor', 'round', 'clamp', '_to_copy',
                    'mm',          # _int_mm, after DecomposeIntMm
                    # dequantize; unsqueeze(x_scale) folds into a new [1, 1] constant
                    '_to_copy', 'mul.Tensor', 'unsqueeze', 'mul.Tensor',

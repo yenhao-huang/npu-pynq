@@ -7,8 +7,10 @@
 // it, so a compiled package computes what the eager PyTorch graph computes:
 //
 //   quant.quantize_per_tensor(x, scale, qmax) -> q          x: [M, K] f32, scale: [1] f32
-//     q     = x * (reciprocal(scale) * 1.0)
+//     q     = x * reciprocal(scale)
 //             |> round (half to even) |> clamp(-qmax, qmax) |> _to_copy(int8)
+//     (eager 1.0 / scale is reciprocal(scale) * 1.0; the multiply by 1.0 is
+//     exact in IEEE 754, so it is left out)
 //
 //   quant.dequantize(acc, x_scale, w_scale) -> y              acc: [M, N] i32
 //     y     = _to_copy(acc, f32) * unsqueeze(x_scale, 1) * unsqueeze(w_scale, 0)
@@ -64,10 +66,6 @@ Value toCopy(PatternRewriter &rewriter, Location loc, Value value, ValueTensorTy
                                nonBlocking, none);
 }
 
-Value floatConstant(PatternRewriter &rewriter, Location loc, double value) {
-  return ConstantFloatOp::create(rewriter, loc, rewriter.getF64FloatAttr(value));
-}
-
 Value intConstant(PatternRewriter &rewriter, Location loc, int64_t value) {
   return ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(value));
 }
@@ -90,10 +88,7 @@ struct DecomposeQuantizePerTensor : OpRewritePattern<OperatorOp> {
     Location loc = op.getLoc();
 
     // q = to_int8(clamp(round(x * (1 / scale)), -qmax, qmax))
-    // Python's 1.0 / scale is reciprocal, then a multiply by 1.0.
-    Value reciprocal = AtenReciprocalOp::create(rewriter, loc, scaleType, scale);
-    Value inverse = AtenMulScalarOp::create(rewriter, loc, scaleType, reciprocal,
-                                            floatConstant(rewriter, loc, 1.0));
+    Value inverse = AtenReciprocalOp::create(rewriter, loc, scaleType, scale);
     Value scaled = AtenMulTensorOp::create(rewriter, loc, xType, x, inverse);
     Value rounded = AtenRoundOp::create(rewriter, loc, xType, scaled);
     Value saturated = AtenClampOp::create(rewriter, loc, xType, rounded, intConstant(rewriter, loc, -qmax),
