@@ -49,6 +49,7 @@ The configs live in `configs/`:
 | --- | --- |
 | `export_risc_v_npu.yml` | RV32IMC programs on the CVA6 scalar core (the default); needs a bitstream built with `--scalar-impl CVA6`. Not yet exported or run on the board. |
 | `export.yml` | the fixed `npu_pynq` instruction stream, which runs on the board with the default bitstream |
+| `export_riscv_npu_without_att.yml` | as `export_risc_v_npu.yml`, but `allow_ops` keeps the attentions in float on the CPU; only the linear layers use the matrix core. Not yet exported or run on the board. |
 
 To use the `npu_pynq` one, swap the config in the command above and build the
 bitstream without `--scalar-impl CVA6`.
