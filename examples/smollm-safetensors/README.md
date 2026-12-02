@@ -73,13 +73,21 @@ works. It refuses to run while `src/` has uncommitted changes.
 vivado -mode batch -source src/hw/vivado_tcl/npu_accelerator/build_overlay.tcl -tclargs --scalar-impl CVA6 --allow-dirty
 ```
 
-The CVA6 build is exploratory: it has not been run in Vivado yet, and
-`--allow-dirty` skips the overlay verifier, so nothing is copied out. Under
-`build/vivado/npu_accelerator_16x16_cva6/project/`, copy
-`npu_accelerator.runs/impl_1/npu_accelerator_bd_wrapper.bit` and
-`npu_accelerator.gen/sources_1/bd/npu_accelerator_bd/hw_handoff/npu_accelerator_bd.hwh`
-to `dist/smollm/overlay/` as `npu_accelerator.bit` and `npu_accelerator.hwh`.
-For the `npu_pynq` config, drop both flags and add `--out dist/smollm/overlay`.
+The CVA6 build is exploratory. `--allow-dirty` skips the overlay verifier and
+publishes nothing, so `--out` has no effect: the script stops after routing
+and leaves the BIT and HWH in its project,
+`build/vivado/npu_accelerator_16x16_cva6/project/`. Copy them into the
+directory the deploy step sends:
+
+```powershell
+$proj = "build/vivado/npu_accelerator_16x16_cva6/project"
+New-Item -ItemType Directory -Force dist/smollm/overlay | Out-Null
+Copy-Item "$proj/npu_accelerator.runs/impl_1/npu_accelerator_bd_wrapper.bit" dist/smollm/overlay/npu_accelerator.bit
+Copy-Item "$proj/npu_accelerator.gen/sources_1/bd/npu_accelerator_bd/hw_handoff/npu_accelerator_bd.hwh" dist/smollm/overlay/npu_accelerator.hwh
+```
+
+For the `npu_pynq` config, drop both flags and add `--out dist/smollm/overlay`:
+that build is verified, and the script copies the overlay there itself.
 
 Already have a 16 x 16 `npu_accelerator.bit` and `npu_accelerator.hwh`? Skip Vivado and
 put them in `dist/smollm/overlay/`. Cloned the repository inside WSL? Copy
