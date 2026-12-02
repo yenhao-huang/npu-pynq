@@ -1,4 +1,4 @@
-# SmolLM2-135M-Instruct, W8A8 on the PYNQ-Z1 NPU driven by its CVA6 scalar core (the default).
+# SmolLM2-135M-Instruct, W8A8 on the PYNQ-Z1 NPU driven by its CVA6 scalar core.
 #   python -m src.export.cli build examples/smollm-safetensors/configs/export_risc_v_npu.yml --out dist/smollm/package
 # Each delegate is compiled to an RV32IMC program for CVA6 instead of the fixed
 # npu_pynq instruction stream, so the bitstream must be built with SCALAR_IMPL="CVA6".
