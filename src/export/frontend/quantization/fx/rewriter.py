@@ -68,7 +68,7 @@ import torch
 from torch import fx
 
 from src.export.frontend.quantization.fx import custom_ops
-from src.export.frontend.quantization.fx.utils.share import OPS, QuantizedOp, attr, layer_key, layer_name, parse, select
+from src.export.frontend.quantization.fx.utils.share import OPS, Keep, QuantizedOp, attr, layer_key, layer_name, parse, select
 
 # The custom ops' overloads, which a graph node calls (fx/custom_ops.py registers them).
 QUANTIZE = getattr(torch.ops, custom_ops.NAMESPACE).quantize_per_tensor.default
@@ -79,10 +79,11 @@ aten = torch.ops.aten
 class Rewriter:
     """Rewrites every node of ``ops`` in each program in passes b then a; re-captures."""
 
-    def __init__(self, ops, plan: dict[tuple, QuantizedOp], qmax: int) -> None:
+    def __init__(self, ops, plan: dict[tuple, QuantizedOp], qmax: int, keep: Keep | None = None) -> None:
         self.ops = tuple(ops)          # the op names whose nodes are rewritten
         self.plan = plan               # layer key -> QuantizedOp
         self.qmax = qmax               # the scheme's activation_qmax
+        self.keep = keep               # which nodes are rewritten (share.Keep)
         self.gm: fx.GraphModule | None = None   # the module being rewritten
         self.inserted: list[dict] = []          # per rewritten node, what pass b inserted, for pass a
 
@@ -106,7 +107,7 @@ class Rewriter:
         the INT8 weight buffer in place of the float weight and, for a layer with an activation
         scale, the quantize before its input and the dequantize after."""
         graph, self.inserted = self.gm.graph, []
-        for node in select(self.gm, self.ops):
+        for node in select(self.gm, self.ops, self.keep):
             kind, args = parse(node)
             key = layer_key(self.gm, kind, args)
             if key not in self.plan:

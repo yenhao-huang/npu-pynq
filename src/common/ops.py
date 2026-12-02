@@ -3,6 +3,7 @@
     KINDS            op kind -> its ATen overload: the one place a kind is named
     kind_of(node)    the kind of an FX node, or None
     args_of(node)    the node's arguments by their ATen schema names, defaults filled in
+    module_path(node) the path of the module that calls the node (model.layers.0.self_attn)
 
 The quantization library (src/export/frontend/quantization/) names ops by
 these kinds and reads their arguments with ``args_of``; so may a device's
@@ -56,3 +57,11 @@ def args_of(node: fx.Node) -> dict:
             raise ValueError(f'{node.name}: {node.target} has no argument {arg.name!r}')
         out[arg.name] = tuple(value) if isinstance(value, list) else value
     return out
+
+
+def module_path(node: fx.Node) -> str:
+    """The path of the innermost module that calls ``node`` (``model.layers.0.self_attn``), from
+    torch.export's nn_module_stack; '' at the top level. Every program captured from the same
+    model sees the same path."""
+    stack = node.meta.get('nn_module_stack')
+    return list(stack.values())[-1][0] if stack else ''

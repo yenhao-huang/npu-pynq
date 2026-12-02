@@ -9,3 +9,9 @@ matrix core, so it accepts the same schemes (plan 2026-1112-003 section 6.2).
 """
 
 ACCEPTED_SCHEMES = ('w8a8', 'w4a8')
+
+# The op kinds (src/common/ops.py KINDS) whose GEMMs the array runs once
+# quantized. The export quantizes them, and a config's allow_ops picks among
+# them; a kind left in float is one the middle end's claim rule
+# (backend/delegates/<device>/allow_op.h) does not take, so it runs on the CPU.
+OPS = ('linear', 'conv2d', 'attention')

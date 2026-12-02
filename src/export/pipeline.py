@@ -3,7 +3,9 @@
     load           a framework builds the float model (frontend/load)
     export_graph   torch.export: one ExportedProgram per entry point, undecomposed
     quantize       a graph pass quantizes each program (frontend/quantization),
-                   calibrated on the config's calibration: inputs
+                   calibrated on the config's calibration: inputs; the
+                   config's allow_ops leaves some of the NPU's ops in float,
+                   so they stay on the CPU
     to_mlir        ATen decompositions, then torch-mlir's importer: torch.mlir, the torch dialect
     pynqo-middle-end the C++ middle end (middle-end/): our rewrites, torch-mlir's
                    pipelines to linalg on tensors, then device assignment and
@@ -22,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import time
+from typing import Callable, NamedTuple
 
 # The runtime refuses a package with any other format.
 # Keep this equal to FORMAT in src/runtime/share/loader.py.
@@ -123,15 +126,95 @@ def delegates_dir(model_mlir: Path) -> Path:
     return Path(model_mlir).parent / 'delegates'
 
 
-def check_scheme(config: dict) -> None:
-    """Refuse a package for the NPU in a scheme it cannot run, before any work is done."""
+def _device_quant() -> dict:
+    """Config device name -> its spec/quant.py, for each NPU."""
     from src.vendors.npu_pynq.spec import quant as npu_quant
     from src.vendors.risc_v_npu.spec import quant as risc_v_npu_quant
 
+    return {'npu': npu_quant, 'risc_v_npu': risc_v_npu_quant}
+
+
+def check_scheme(config: dict) -> None:
+    """Refuse a package for the NPU in a scheme it cannot run, before any work is done."""
     scheme = config.get('quantization')
-    for device, quant in (('npu', npu_quant), ('risc_v_npu', risc_v_npu_quant)):
+    for device, quant in _device_quant().items():
         if device in config['devices'] and scheme not in quant.ACCEPTED_SCHEMES:
             raise ValueError(f'{device} accepts {quant.ACCEPTED_SCHEMES}, not {scheme!r}')
+
+
+class Allowed(NamedTuple):
+    """One NPU's ``allow_ops`` entry, checked."""
+    runs: frozenset[str]          # the kinds the device runs (its spec/quant.py OPS)
+    ops: frozenset[str]           # those the config lets it run
+    exclude: tuple[str, ...]      # module-path globs kept on the CPU
+
+    def allows(self, kind: str, path: str) -> bool:
+        from fnmatch import fnmatchcase
+
+        parts = path.split('.')
+        ancestors = ['.'.join(parts[:i]) for i in range(1, len(parts) + 1)]
+        return kind in self.ops and not any(fnmatchcase(a, p) for a in ancestors for p in self.exclude)
+
+
+def allowed_ops(config: dict) -> dict[str, Allowed]:
+    """The config's ``allow_ops``, checked, for every NPU of its ``devices``.
+
+        allow_ops:
+          npu:
+            ops: [linear, conv2d]       # kinds (src/common/ops.py); default: all the NPU runs
+            exclude: ["lm_head"]        # glob on the module path; a match stays on the CPU
+
+    A device without an entry runs every op it can. A device not in
+    ``devices``, a kind the device does not run, or a key other than ``ops``
+    and ``exclude`` is refused, before any work is done."""
+    quants = {d: q for d, q in _device_quant().items() if d in config['devices']}
+    allow = config.get('allow_ops') or {}
+    if not isinstance(allow, dict):
+        raise ValueError(f'allow_ops must map a device to its ops and exclude, not {allow!r}')
+    stray = [d for d in allow if d not in quants]
+    if stray:
+        raise ValueError(f"allow_ops names {stray}, not an NPU of devices {list(config['devices'])}")
+    out = {}
+    for device, quant in quants.items():
+        entry = allow.get(device) or {}
+        if not isinstance(entry, dict) or set(entry) - {'ops', 'exclude'}:
+            raise ValueError(f'allow_ops.{device} takes ops and exclude, not {entry!r}')
+        ops, exclude = entry.get('ops', quant.OPS), entry.get('exclude', ())
+        if isinstance(ops, str) or isinstance(exclude, str):
+            raise ValueError(f'allow_ops.{device}: ops and exclude are lists')
+        unknown = [op for op in ops if op not in quant.OPS]
+        if unknown:
+            raise ValueError(f'allow_ops.{device}.ops: {device} does not run {unknown}; it runs {list(quant.OPS)}')
+        out[device] = Allowed(frozenset(quant.OPS), frozenset(ops), tuple(str(p) for p in exclude))
+    return out
+
+
+def quantized_nodes(config: dict) -> Callable | None:
+    """The ``keep`` predicate ``quantize`` takes for the config's ``allow_ops``; None without one.
+
+    A node of a kind some NPU runs is quantized when one of them allows it;
+    left in float, the middle end does not claim it and the CPU runs it. A
+    node of any other kind (embedding) is quantized as before. ``exclude``
+    matches the module path in the model as loaded (``lm_head``,
+    ``model.layers.0.self_attn``), the graph's path without export_graph's
+    MODEL_ROOT, or any of its ancestors: ``model.layers.0`` keeps a whole
+    layer on the CPU."""
+    if not config.get('allow_ops'):
+        return None
+    from src.common.ops import kind_of, module_path
+    from src.export.frontend.export_graph import MODEL_ROOT
+
+    allowed = list(allowed_ops(config).values())
+
+    def keep(node) -> bool:
+        kind = kind_of(node)
+        runs = [a for a in allowed if kind in a.runs]
+        if not runs:
+            return True
+        path = module_path(node)
+        path = path[len(MODEL_ROOT) + 1:] if path.startswith(MODEL_ROOT + '.') else path
+        return any(a.allows(kind, path) for a in runs)
+    return keep
 
 
 def calibration_inputs(config: dict, programs: dict, source: str, cache=None) -> dict[str, list[tuple]]:
@@ -198,6 +281,7 @@ def export_package(config: dict, out: str | Path, source: str | None = None,
     from src.vendors.npu_pynq.spec import isa
 
     check_scheme(config)
+    allowed_ops(config)
     times = timings if timings is not None else {}
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -228,12 +312,13 @@ def export_package(config: dict, out: str | Path, source: str | None = None,
     times['export_graph'] = time.monotonic() - start
 
     # quantize: calibrate on the config's inputs, then a graph pass rewrites each
-    # program's linears, convolutions and embeddings.
+    # program's linears, convolutions, attentions and embeddings; those the
+    # config's allow_ops keeps off the NPU stay float.
     scheme = config.get('quantization')
     start = time.monotonic()
     if scheme:
         calibration = calibration_inputs(config, programs, src, cache) if 'calibration' in config else None
-        programs = quantize(programs, scheme, calibration)
+        programs = quantize(programs, scheme, calibration, quantized_nodes(config))
     times['quantize'] = time.monotonic() - start
 
     # to_mlir: ATen decompositions, then torch-mlir's importer writes the programs as

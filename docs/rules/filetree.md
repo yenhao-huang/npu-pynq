@@ -68,7 +68,7 @@ npu_repo_in_pynq/
 |   |-- vendors/                 one folder per accelerator, run time only: spec/ and driver/; read by
 |   |   |                        export and runtime, references neither
 |   |   `-- npu_pynq/
-|   |       |-- spec/            hardware facts: isa.py, abi.py (registers), layout.py, quant.py (schemes accepted), board.py
+|   |       |-- spec/            hardware facts: isa.py, abi.py (registers), layout.py, quant.py (schemes accepted, ops run), board.py
 |   |       `-- driver/          board side; follows spec/
 |   |           |-- npu_rt/      libnpu_rt (C++): the NPU delegate backend, PYNQ and SIM backends,
 |   |           |                built on the target with its own g++ and CMake
@@ -252,7 +252,8 @@ encodes and decodes the instruction set, `abi.py` is everything around it that
 software uses to talk to the NPU (identity and version, capability bits, the
 AXI-Lite register map, status bits, error codes; `src/test/tests/test_abi.py`
 checks the RTL and `driver/npu_rt/` against it), `layout.py` fixes how a tiled GEMM
-maps onto DDR, `quant.py` names the quantization schemes the NPU accepts, and
+maps onto DDR, `quant.py` names the quantization schemes the NPU accepts and the op kinds it
+runs (a config's `allow_ops` picks among them), and
 `board.py` the board's CPU. RTL opcodes must match `isa.py`;
 `src/test/tests/test_isa.py` enforces that against the golden model
 `src/test/model/isa_sim.py`.
