@@ -11,8 +11,8 @@ the two granularities) it computes, per layer key, a Scales:
     activation_scale   per_tensor, for the scheme's calibrated_ops only: per
                        activation the op quantizes (OPS[kind].scales),
                        max(amax, eps) / activation_qmax, amax
-                         - for an input (OPS[kind].inputs: x of linear and
-                           conv2d; q, k, v of attention), the largest |value|
+                         - for an input (OPS[kind].inputs: input of linear and
+                           conv2d; query, key, value of attention), the largest |value|
                            seen while the float programs ran on the
                            calibration inputs (torch.fx.Interpreter);
                          - for an activation the op computes inside itself

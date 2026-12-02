@@ -63,6 +63,8 @@ npu_repo_in_pynq/
 |   |   |-- vectors/
 |   |   |   `-- risc_v_npu/      rv32asm.py, isa_to_rv.py: ISA test programs as RISC-V for the CVA6 bench
 |   |   `-- waves/
+|   |-- common/                  ops.py: the ATen op kinds (KINDS, kind_of) and args_of, one name per op
+|   |                            for every table keyed by kind; imports torch only, no other src/ package
 |   |-- vendors/                 one folder per accelerator, run time only: spec/ and driver/; read by
 |   |   |                        export and runtime, references neither
 |   |   `-- npu_pynq/

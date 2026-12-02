@@ -60,8 +60,12 @@ Responsibilities are split by kind of work:
    static scale, which the Calibrator gives an activation scale. Its
    parameters (qmax, eps, granularities) are what the Calibrator computes
    the scales from.
-   A new ATen op gets an entry there: its target and how to parse its node
-   into named arguments (`weight`, and `x` for an op whose input is quantized).
+   A new ATen op is first named in `KINDS` of `src/common/ops.py` (its kind
+   and ATen overload), which also reads its node into arguments by their
+   schema names (`args_of`); then it gets an `OPS` entry: which of those
+   arguments are the activations it quantizes (`input` of linear) and
+   whether it reads a `weight`. `src/common/` knows no device, so importing
+   it keeps this library device-free.
 2. Subclass `QuantizedLayer` (`fx/quantizer/base.py`) in
    `fx/quantizer/<scheme>.py` and override the method of each op in `ops`,
    named after the op: `linear(weight, scales)`, `conv2d(weight, scales)`,
