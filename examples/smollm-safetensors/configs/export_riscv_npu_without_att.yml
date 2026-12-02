@@ -1,4 +1,4 @@
-# SmolLM2-135M-Instruct, W8A8 on the CVA6-driven NPU, with attention kept on the CPU.
+# SmolLM2-135M-Instruct, W8A8 on the CVA6-driven NPU, with attention kept on the CPU (the default).
 #   python -m src.export.cli build examples/smollm-safetensors/configs/export_riscv_npu_without_att.yml --out dist/smollm/package
 # export_risc_v_npu.yml with allow_ops: the matrix core runs only the linear layers;
 # the 30 scaled_dot_product_attention ops are left in float and run on the A9.
