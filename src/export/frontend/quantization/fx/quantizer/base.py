@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import torch
 
-from src.export.frontend.quantization.fx.utils.share import OPS, QuantizedOp, Scales, layer_key, layer_name, parse, select, weight_of
+from src.export.frontend.quantization.fx.utils.share import OPS, Keep, QuantizedOp, Scales, layer_key, layer_name, parse, select, weight_of
 
 
 class QuantizedLayer:
@@ -39,7 +39,8 @@ class QuantizedLayer:
 class Quantizer:
     """Runs a scheme's QuantizedLayer over every program: checks each node, quantizes each layer once."""
 
-    def __init__(self, layer: QuantizedLayer, ops, scales: dict[tuple, Scales]) -> None:
+    def __init__(self, layer: QuantizedLayer, ops, scales: dict[tuple, Scales],
+                 keep: Keep | None = None) -> None:
         missing = [op for op in ops if OPS[op].weight
                    and getattr(type(layer), op, None) is getattr(QuantizedLayer, op, object())]
         if missing:
@@ -47,6 +48,7 @@ class Quantizer:
         self.layer = layer
         self.ops = tuple(ops)          # the scheme's op names (schemes.py's ``ops``)
         self.scales = scales           # layer key -> Scales, from the Calibrator
+        self.keep = keep               # which nodes are quantized (share.Keep)
 
     def run(self, programs: dict[str, torch.export.ExportedProgram]) -> dict[tuple, QuantizedOp]:
         """Check every node of ``ops`` in every program, quantize each layer once; return the plan.
@@ -56,7 +58,7 @@ class Quantizer:
         plan: dict[tuple, QuantizedOp] = {}
         for ep in programs.values():
             gm = ep.module()
-            for node in select(gm, self.ops):
+            for node in select(gm, self.ops, self.keep):
                 kind, args = parse(node)
                 self.layer.check(kind, args)
                 key = layer_key(gm, kind, args)

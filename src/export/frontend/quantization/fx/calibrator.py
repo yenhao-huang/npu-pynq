@@ -38,13 +38,13 @@ from __future__ import annotations
 import torch
 from torch import fx
 
-from src.export.frontend.quantization.fx.utils.share import OPS, Scales, layer_key, layer_name, parse, select, weight_of
+from src.export.frontend.quantization.fx.utils.share import OPS, Keep, Scales, layer_key, layer_name, parse, select, weight_of
 
 
 class Calibrator:
     """Holds the scheme's parameters and the largest |input| seen per layer key."""
 
-    def __init__(self, scheme: dict) -> None:
+    def __init__(self, scheme: dict, keep: Keep | None = None) -> None:
         if scheme['weight_granularity'] != 'per_channel':
             raise ValueError(f"{scheme['name']}: weight granularity {scheme['weight_granularity']!r} "
                              "is not implemented; the Calibrator computes per_channel")
@@ -52,6 +52,7 @@ class Calibrator:
             raise ValueError(f"{scheme['name']}: activation granularity {scheme['activation_granularity']!r} "
                              "is not implemented; the Calibrator computes per_tensor")
         self.scheme = scheme
+        self.keep = keep                           # which nodes are quantized (share.Keep)
         self.amax: dict[tuple, list[float]] = {}   # layer key -> largest |value| seen, per OPS[kind].inputs
 
     def run(self, programs: dict[str, torch.export.ExportedProgram],
@@ -62,7 +63,7 @@ class Calibrator:
         scales: dict[tuple, Scales] = {}
         for ep in programs.values():
             gm = ep.module()
-            for node in select(gm, scheme['ops']):
+            for node in select(gm, scheme['ops'], self.keep):
                 kind, args = parse(node)
                 key = layer_key(gm, kind, args)
                 if key in scales:
@@ -87,7 +88,7 @@ class Calibrator:
         for name, inputs in calibration.items():
             gm = programs[name].module()
             layers = {}
-            for n in select(gm, self.scheme['calibrated_ops']):
+            for n in select(gm, self.scheme['calibrated_ops'], self.keep):
                 kind, args = parse(n)
                 layers[n] = (layer_key(gm, kind, args), [args[i] for i in OPS[kind].inputs])
             amax = self.amax

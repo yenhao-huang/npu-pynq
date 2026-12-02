@@ -90,6 +90,11 @@ def functional_cache(spec: CacheSpec, kv, pos):
     return FunctionalCache()
 
 
+# The attribute Step and Classify keep the model under: every module path in an exported
+# graph (nn_module_stack) starts with it, as "model.lm_head" for the model's "lm_head".
+MODEL_ROOT = 'model'
+
+
 class Step(nn.Module):
     """One call of the LM over T tokens at ``pos`` with an explicit cache."""
 

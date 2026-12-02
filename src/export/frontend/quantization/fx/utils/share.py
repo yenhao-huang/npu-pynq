@@ -15,28 +15,24 @@ the stages pass on, one per layer key.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import torch
 from torch import fx
 
-from src.common.ops import args_of, kind_of
+from src.common.ops import args_of, kind_of, module_path
 
 
 def _module(node: fx.Node) -> tuple[str, int]:
     """Where a node without a weight sits in the model: (the path of the innermost module that
-    calls it, from torch.export's nn_module_stack, '' at the top level; how many nodes of its
-    kind that module called before it). Every program captured from the same model sees the
-    same path, so this names the layer in prefill and decode alike."""
-    def path(n: fx.Node) -> str:
-        stack = n.meta.get('nn_module_stack')
-        return list(stack.values())[-1][0] if stack else ''
-
-    here, before = path(node), 0
+    calls it, src/common/ops.py module_path; how many nodes of its kind that module called
+    before it). Every program captured from the same model sees the same path, so this names
+    the layer in prefill and decode alike."""
+    here, before = module_path(node), 0
     for n in node.graph.nodes:
         if n is node:
             break
-        if n.op == 'call_function' and n.target == node.target and path(n) == here:
+        if n.op == 'call_function' and n.target == node.target and module_path(n) == here:
             before += 1
     return here, before
 
@@ -100,10 +96,14 @@ class QuantizedOp(NamedTuple):
         return tuple(out)
 
 
-def select(gm: fx.GraphModule, ops) -> list[fx.Node]:
-    """The nodes of ``gm`` that the op names ``ops`` cover, in graph order."""
+Keep = Callable[[fx.Node], bool]
+"""Which nodes of the scheme's ops to quantize; the rest stay float. None keeps every node."""
+
+
+def select(gm: fx.GraphModule, ops, keep: Keep | None = None) -> list[fx.Node]:
+    """The nodes of ``gm`` that the op names ``ops`` cover and ``keep`` accepts, in graph order."""
     kinds = set(ops)
-    return [n for n in gm.graph.nodes if kind_of(n) in kinds]
+    return [n for n in gm.graph.nodes if kind_of(n) in kinds and (keep is None or keep(n))]
 
 
 def parse(node: fx.Node) -> tuple[str, dict]:

@@ -45,7 +45,7 @@ from src.export.frontend.quantization.fx.calibrator import Calibrator
 from src.export.frontend.quantization.fx.quantizer.base import QuantizedLayer, Quantizer
 from src.export.frontend.quantization.fx.quantizer.w8a8 import W8A8QuantizedLayer
 from src.export.frontend.quantization.fx.rewriter import Rewriter
-from src.export.frontend.quantization.fx.utils.share import OPS
+from src.export.frontend.quantization.fx.utils.share import OPS, Keep
 from src.export.frontend.quantization.schemes import SCHEMES
 
 # Scheme name -> how it quantizes each op. Its parameters are schemes.SCHEMES.
@@ -53,12 +53,14 @@ LAYERS: dict[str, type[QuantizedLayer]] = {'w8a8': W8A8QuantizedLayer}
 
 
 def quantize(programs: dict[str, torch.export.ExportedProgram], scheme: str,
-             calibration: dict[str, list[tuple]] | None = None
+             calibration: dict[str, list[tuple]] | None = None, keep: Keep | None = None
              ) -> dict[str, torch.export.ExportedProgram]:
     """Quantize every program with ``scheme``; return them re-captured, undecomposed.
 
     ``calibration`` maps a program's name to the argument tuples to calibrate
-    it on; each one is passed as ``ep.module()(*args)``."""
+    it on; each one is passed as ``ep.module()(*args)``. ``keep`` picks the
+    nodes of the scheme's ops to quantize; every other one stays float. None
+    quantizes them all."""
     try:
         layer_class = LAYERS[scheme]
     except KeyError:
@@ -71,6 +73,6 @@ def quantize(programs: dict[str, torch.export.ExportedProgram], scheme: str,
     if uncalibrated:
         raise ValueError(f'{scheme}: {uncalibrated} have no weight, so all their scales are calibrated; '
                          'list them in calibrated_ops too')
-    scales = Calibrator(spec).run(programs, calibration or {})                     # 1. statistics -> scales
-    plan = Quantizer(layer_class(), spec['ops'], scales).run(programs)             # 2. quantize weights with them
-    return Rewriter(spec['ops'], plan, spec['activation_qmax']).run(programs)      # 3. replace nodes
+    scales = Calibrator(spec, keep).run(programs, calibration or {})                     # 1. statistics -> scales
+    plan = Quantizer(layer_class(), spec['ops'], scales, keep).run(programs)             # 2. quantize weights with them
+    return Rewriter(spec['ops'], plan, spec['activation_qmax'], keep).run(programs)      # 3. replace nodes
