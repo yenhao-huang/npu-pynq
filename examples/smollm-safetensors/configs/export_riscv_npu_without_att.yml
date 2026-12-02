@@ -1,0 +1,23 @@
+# SmolLM2-135M-Instruct, W8A8 on the CVA6-driven NPU, with attention kept on the CPU.
+#   python -m src.export.cli build examples/smollm-safetensors/configs/export_riscv_npu_without_att.yml --out dist/smollm/package
+# export_risc_v_npu.yml with allow_ops: the matrix core runs only the linear layers;
+# the 30 scaled_dot_product_attention ops are left in float and run on the A9.
+# Needs a bitstream built with SCALAR_IMPL="CVA6", as export_risc_v_npu.yml does.
+model: smollm2-135m-instruct
+load:
+  framework: huggingface
+  source: examples/smollm-safetensors/model/checkpoint   # or a Hub id
+quantization: w8a8           # risc_v_npu accepts w8a8 or w4a8
+calibration:                # what the static activation scales are measured on
+  text: data/calib/smollm.txt   # C4 text (download_calib.sh), tokenized with the checkpoint's tokenizer
+  count: 32                 # prefill chunks of `chunk` tokens
+graph:
+  kind: llm
+  # Both are compiled into the graph's static shapes; changing either needs a re-export.
+  max_seq: 256              # slots in the KV cache: prompt plus output cannot exceed it
+  chunk: 16                 # tokens per prefill call
+devices: [cpu, risc_v_npu]  # the linear layers go to CVA6 + the 16 x 16 matrix core
+allow_ops:
+  risc_v_npu:
+    ops: [linear]           # kinds from src/common/ops.py; attention stays float on the CPU
+cpus: [arm-cortex-a9, native]   # one model.so each: the board and this host
