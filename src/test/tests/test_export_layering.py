@@ -128,6 +128,16 @@ class ExportLayeringTest(unittest.TestCase):
                     with self.subTest(path=path.relative_to(src).as_posix(), module=module):
                         self.assertFalse(module.startswith('src.export'), f'{path.name} imports {module}')
 
+    def test_common_imports_no_other_src_package(self):
+        # src/common/ is the vocabulary export, vendors and runtime share; it
+        # can stay below all three only if it imports none of them.
+        src = FRONTEND.parents[1]
+        for path in sorted((src / 'common').rglob('*.py')):
+            for module in imports(path):
+                with self.subTest(path=path.relative_to(src).as_posix(), module=module):
+                    self.assertFalse(module.startswith('src.') and not module.startswith('src.common'),
+                                     f'{path.name} imports {module}')
+
 
 def link_libraries(cmake: Path, target: str) -> list[str]:
     """The libraries every target_link_libraries(``target`` ...) in ``cmake`` names."""

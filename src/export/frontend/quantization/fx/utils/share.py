@@ -4,9 +4,10 @@ export_graph captures each entry point undecomposed, so every op a scheme
 quantizes is one aten.linear, aten.conv2d, aten.embedding or
 aten.scaled_dot_product_attention node of the unlifted module
 (``ep.module()``); the first three read their weight through a get_attr,
-attention has no weight. ``OPS`` says, per op name (schemes.py's ``ops``),
-which node that is, how to read its arguments and which of them are the
-activations a calibrated op quantizes; ``select``, ``parse`` and
+attention has no weight. An op is named by its kind and read by its ATen
+schema argument names, both from src/common/ops.py (KINDS, args_of). ``OPS``
+says, per kind a scheme can quantize (schemes.py's ``ops``), which arguments
+are the activations a calibrated op quantizes; ``select``, ``parse`` and
 ``layer_key`` find the nodes, read them and name their layers. ``Scales``
 (Calibrator -> Quantizer) and ``QuantizedOp`` (Quantizer -> Rewriter) are what
 the stages pass on, one per layer key.
@@ -14,44 +15,12 @@ the stages pass on, one per layer key.
 
 from __future__ import annotations
 
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 import torch
 from torch import fx
 
-aten = torch.ops.aten
-
-
-def _linear(node: fx.Node) -> dict:
-    # aten.linear(x, weight, bias=None)
-    x, w, b = list(node.args) + [None] * (3 - len(node.args))
-    return {'x': x, 'weight': w, 'bias': b}
-
-
-def _conv2d(node: fx.Node) -> dict:
-    # aten.conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)
-    defaults = [None, None, None, [1, 1], [0, 0], [1, 1], 1]
-    x, w, b, stride, padding, dilation, groups = list(node.args) + defaults[len(node.args):]
-    return {'x': x, 'weight': w, 'bias': b, 'stride': tuple(stride), 'padding': tuple(padding),
-            'dilation': tuple(dilation), 'groups': groups}
-
-
-def _embedding(node: fx.Node) -> dict:
-    # aten.embedding(weight, ids, ...)
-    w, ids = node.args[:2]
-    return {'weight': w, 'ids': ids}
-
-
-def _attention(node: fx.Node) -> dict:
-    # aten.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False,
-    #                                   *, scale=None, enable_gqa=False)
-    defaults = [None, None, None, None, 0.0, False]
-    q, k, v, mask, dropout_p, is_causal = list(node.args) + defaults[len(node.args):]
-    kw = node.kwargs
-    return {'q': q, 'k': k, 'v': v, 'mask': kw.get('attn_mask', mask),
-            'dropout_p': kw.get('dropout_p', dropout_p), 'is_causal': kw.get('is_causal', is_causal),
-            'scale': kw.get('scale'), 'enable_gqa': kw.get('enable_gqa', False),
-            'module': _module(node)}
+from src.common.ops import args_of, kind_of
 
 
 def _module(node: fx.Node) -> tuple[str, int]:
@@ -72,15 +41,12 @@ def _module(node: fx.Node) -> tuple[str, int]:
     return here, before
 
 
-class AtenOp(NamedTuple):
-    """One op a scheme can quantize, at the ATen level."""
-    target: object                      # the aten node
-    parse: Callable[[fx.Node], dict]    # the node -> its arguments by name; 'weight' is the get_attr
-                                        # node of an op with a weight, 'module' (_module) names the
-                                        # layer of one without
-    inputs: tuple[str, ...] = ()        # the activation arguments a calibrated op quantizes; the
-                                        # Calibrator measures each
-    weight: bool = True                 # whether the op reads a weight
+class QuantOp(NamedTuple):
+    """What quantizing one op kind takes, beyond its node (src/common/ops.py reads that)."""
+    inputs: tuple[str, ...] = ()        # the activation arguments (schema names) a calibrated op
+                                        # quantizes; the Calibrator measures each
+    weight: bool = True                 # whether the op reads a weight (its 'weight' argument, a
+                                        # get_attr); one without is named by _module
     bounds: tuple[tuple[str, float], ...] = ()
                                         # activations the op computes inside itself (not in the
                                         # float graph) and quantizes, each with the bound on its
@@ -94,15 +60,12 @@ class AtenOp(NamedTuple):
 
 
 OPS = {
-    'linear': AtenOp(aten.linear.default, _linear, ('x',)),
-    'conv2d': AtenOp(aten.conv2d.default, _conv2d, ('x',)),
-    'embedding': AtenOp(aten.embedding.default, _embedding),
+    'linear': QuantOp(('input',)),
+    'conv2d': QuantOp(('input',)),
+    'embedding': QuantOp(),
     # P = softmax(Q·Kᵀ * scale + mask) is a probability: |P| <= 1.
-    'attention': AtenOp(aten.scaled_dot_product_attention.default, _attention, ('q', 'k', 'v'),
-                        weight=False, bounds=(('p', 1.0),)),
+    'attention': QuantOp(('query', 'key', 'value'), weight=False, bounds=(('p', 1.0),)),
 }
-# A node's target -> its op name in OPS.
-OP_NAMES = {op.target: name for name, op in OPS.items()}
 
 
 class Scales(NamedTuple):
@@ -139,14 +102,18 @@ class QuantizedOp(NamedTuple):
 
 def select(gm: fx.GraphModule, ops) -> list[fx.Node]:
     """The nodes of ``gm`` that the op names ``ops`` cover, in graph order."""
-    targets = {OPS[op].target for op in ops}
-    return [n for n in gm.graph.nodes if n.op == 'call_function' and n.target in targets]
+    kinds = set(ops)
+    return [n for n in gm.graph.nodes if kind_of(n) in kinds]
 
 
 def parse(node: fx.Node) -> tuple[str, dict]:
-    """``node``'s op name and its arguments by name."""
-    kind = OP_NAMES[node.target]
-    return kind, OPS[kind].parse(node)
+    """``node``'s op name and its arguments by schema name (src/common/ops.py args_of); an op
+    without a weight also gets 'module' (_module), which names its layer."""
+    kind = kind_of(node)
+    args = args_of(node)
+    if not OPS[kind].weight:
+        args['module'] = _module(node)
+    return kind, args
 
 
 def layer_key(gm: fx.GraphModule, kind: str, args: dict) -> tuple:

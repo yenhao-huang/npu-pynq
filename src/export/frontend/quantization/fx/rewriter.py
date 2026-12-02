@@ -31,7 +31,7 @@ scheme; a scheme that needs another lowering adds its rule here):
                 whose right operand is known only at run time: the claim rule's
                 dynamic form, delegates/<device>/allow_op.h), with
                 the scales of OPS['attention'].scales as buffers
-                <module path>_attention_<i>_{q,k,v,p}_scale:
+                <module path>_attention_<i>_{query,key,value,p}_scale:
 
         Qq = quantize(Q, s_q)                   [H, T, D] INT8
         Kq = quantize(K, s_k)ᵀ per K/V head     [G, D, S] INT8
@@ -130,8 +130,8 @@ class Rewriter:
             _, w_scale, x_scale = buffers
             with graph.inserting_before(node):
                 entry['quantize'] = graph.call_function(QUANTIZE,
-                                                        (args['x'], x_scale, self.qmax))
-            node.replace_input_with(args['x'], entry['quantize'])
+                                                        (args['input'], x_scale, self.qmax))
+            node.replace_input_with(args['input'], entry['quantize'])
             users = list(node.users)
             with graph.inserting_after(node):
                 entry['dequantize'] = graph.call_function(DEQUANTIZE, (node, x_scale, w_scale))
@@ -151,11 +151,11 @@ class Rewriter:
             node, kind, args, buffers = entry['node'], entry['kind'], entry['args'], entry['buffers']
             if kind == 'embedding':
                 with graph.inserting_before(node):
-                    new = graph.call_function(_lookup, (args['ids'], *buffers))
+                    new = graph.call_function(_lookup, (args['indices'], *buffers))
                 node.replace_all_uses_with(new)
                 graph.erase_node(node)
                 continue
-            quantize, last, x = entry['quantize'], entry['dequantize'], args['x']
+            quantize, last, x = entry['quantize'], entry['dequantize'], args['input']
             k, n = attr(self.gm, buffers[0].target).shape           # the INT8 weight's [K, N]
             if kind == 'linear':
                 rows, back = (_rows, (x, k)), (_unrows, (x, n))
@@ -187,21 +187,21 @@ class Rewriter:
         name = layer_name(entry['kind'], args)
         if args['dropout_p']:
             raise ValueError(f'{name}: INT8 attention takes no dropout')
-        q = args['q'].meta['val']
+        q = args['query'].meta['val']
         if q.dim() != 4 or q.shape[0] != 1:
             raise ValueError(f'{name}: INT8 attention expects Q as [1, heads, tokens, head_dim]')
         heads, head_dim = q.shape[1], q.shape[3]
-        k, v = _kv_heads(args['k'], heads), _kv_heads(args['v'], heads)
+        k, v = _kv_heads(args['key'], heads), _kv_heads(args['value'], heads)
         if k.meta['val'].shape[1] != v.meta['val'].shape[1]:
             # Only one is repeat_kv's copy: keep both as copied, exact but each K/V head is then
             # quantized once per query head.
-            k, v = args['k'], args['v']
+            k, v = args['key'], args['value']
         kv_heads = k.meta['val'].shape[1]
         if heads % kv_heads:
             raise ValueError(f'{name}: {heads} query heads do not share {kv_heads} K/V heads evenly')
         scale = args['scale'] if args['scale'] is not None else 1.0 / head_dim ** 0.5
         with graph.inserting_before(node):
-            new = graph.call_function(_int8_attention, (args['q'], k, v, args['mask'], *entry['buffers'],
+            new = graph.call_function(_int8_attention, (args['query'], k, v, args['attn_mask'], *entry['buffers'],
                                                         float(scale), bool(args['is_causal']), self.qmax))
         node.replace_all_uses_with(new)
         graph.erase_node(node)

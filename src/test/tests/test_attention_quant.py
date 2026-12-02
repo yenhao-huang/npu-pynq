@@ -184,7 +184,7 @@ class AttentionQuantTest(unittest.TestCase):
         self.assertNotIn('aten.expand.default', targets)
         # Q, K, V and P scales for the one layer.
         self.assertEqual(sorted(name for name, _ in ep.module().named_buffers() if name.startswith('attention_')),
-                         ['attention_0_k_scale', 'attention_0_p_scale', 'attention_0_q_scale', 'attention_0_v_scale'])
+                         ['attention_0_key_scale', 'attention_0_p_scale', 'attention_0_query_scale', 'attention_0_value_scale'])
 
     def test_the_numbers_are_the_int8_arithmetic(self):
         import torch
@@ -192,7 +192,7 @@ class AttentionQuantTest(unittest.TestCase):
         net, calibration = gqa(), calibration_inputs()
         ep = quantized(net, calibration)
         module = ep.module()
-        scales = [float(getattr(module, f'attention_0_{p}_scale')) for p in ('q', 'k', 'v')]
+        scales = [float(getattr(module, f'attention_0_{p}_scale')) for p in ('query', 'key', 'value')]
         x = torch.randn(TOKENS, 64, generator=torch.Generator().manual_seed(13))
         with torch.no_grad():
             got = module(x).numpy()
@@ -256,10 +256,10 @@ class AttentionQuantTest(unittest.TestCase):
         out = quantize(programs, 'w8a8', {'both': [(x,) for x in calibration]})
         both, second = out['both'].module(), out['second'].module()
         names = sorted(n for n, _ in second.named_buffers() if n.endswith('_scale') and 'attention' in n)
-        self.assertEqual(names, [f'model_second_attention_0_{p}_scale' for p in 'kpqv'])
+        self.assertEqual(names, [f'model_second_attention_0_{p}_scale' for p in ('key', 'p', 'query', 'value')])
         for name in names:
             self.assertEqual(float(getattr(second, name)), float(getattr(both, name)))
-        self.assertNotEqual(float(both.model_first_attention_0_q_scale), float(both.model_second_attention_0_q_scale))
+        self.assertNotEqual(float(both.model_first_attention_0_query_scale), float(both.model_second_attention_0_query_scale))
 
     @unittest.skipUnless(tool_is_built() and tool_is_built(pipeline.backend_tool())
                          and sys.platform.startswith('linux'), 'the export tools and Linux are required')

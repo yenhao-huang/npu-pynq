@@ -14,6 +14,7 @@ on-board runtime.
 | `src/hw/vivado_tcl/<design>/` | project-regenerating Tcl | yes |
 | `src/test/` | Makefile, golden model, cocotb tests, vectors | yes (not `build/`, not `waves/`) |
 | `src/deprecate/jit/` | deprecated self-contained just-in-time model, export, runtime and examples | yes |
+| `src/common/` | the ATen op vocabulary (`ops.py`: op kinds and argument reading) that export and vendors share; imports no other `src/` package | yes |
 | `src/vendors/<vendor>/` | what one accelerator needs at run time: `spec/` (hardware facts) and `driver/` (board side); read by export and runtime, references neither | yes |
 | `src/export/` | host-side model export: PyTorch front end (load, torch.export, FX-pass quantization, torch-mlir import), the C++ middle end `pynqo-middle-end`, the C++ back end `pynqo-backend`, and each device's compile-time code in its delegate, `backend/delegates/<device>/` | yes |
 | `src/export/backend/delegates/<device>/` | one device's compile-time code (C++): claim rule (`allow_op.h`, header-only), entry point (`compile.cpp`), `spec/`, `mlir/`, `codegen/`, `package/`; `pynqo-middle-end` includes only `allow_op.h`, `pynqo-backend` links the rest | yes |
