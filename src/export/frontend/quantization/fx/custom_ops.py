@@ -3,6 +3,7 @@
     quant::quantize_per_tensor(x, scale, qmax) -> q
         float32 x, [1] float32 scale -> int8 q of x's shape, symmetric, zero point 0:
         q = clamp(round(x * (1 / scale)), -qmax, qmax)        round half to even
+        scale is fixed: a constant the Calibrator computed at export (static)
 
     quant::dequantize(acc, x_scale, w_scale) -> y
         [M, N] int32, [M] or [1] x_scale, [N] w_scale -> [M, N] float32:
@@ -17,10 +18,16 @@
         [M, K] float32, [M] float32 scale -> [M, K] int8, quantize_per_tensor's
         arithmetic with a scale per row:
         q = clamp(round(x * reciprocal(scale)[:, None]), -qmax, qmax)
+        scale is a variable: dynamic_compute_token_scale(x), computed at run time (dynamic)
 
-A dynamic layer takes dynamic_compute_token_scale's result twice, in quantize_per_token and in
-dequantize, so the scale is two ops' worth of its own rather than a second
-result of the quantize.
+A static layer and a dynamic one differ only in where the scale comes from:
+
+    static    quantize_per_tensor(x, s) -> _int_mm(q, W) -> dequantize(acc, s, w_s)
+    dynamic   dynamic_compute_token_scale(x) -> quantize_per_token(x, s)
+                -> _int_mm(q, W) -> dequantize(acc, s, w_s)
+
+A dynamic layer reads s twice, in quantize_per_token and in dequantize, so
+the scale is an op of its own rather than a second result of the quantize.
 
 torch.export traces each one as a single node (``register_fake`` gives its
 output shapes) and run_decompositions keeps it, because a custom op has no
