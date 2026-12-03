@@ -415,6 +415,125 @@ class QuantizationPassTest(unittest.TestCase):
             quantize(self.float_programs, 'w4a4')
 
 
+def reference_token_scale(x):
+    """w8a8_dynamic's A8 scale: per row (token), max(max_k |x[m, k]|, EPS) / 127, as [M] float32."""
+    return (np.maximum(np.abs(x).max(1), np.float32(EPS)) / np.float32(127)).astype(np.float32)
+
+
+@unittest.skipUnless(HAVE_TORCH, 'torch and transformers are required')
+class DynamicQuantizationTest(unittest.TestCase):
+    """w8a8_dynamic (#244): linear and conv2d inputs quantized per token at run time."""
+
+    def quantized(self, net, x):
+        import torch
+        from src.export.frontend.quantization import quantize
+
+        with torch.no_grad():
+            return quantize({'forward': torch.export.export(net, (x,), strict=False)}, 'w8a8_dynamic')['forward']
+
+    def test_a_dynamic_linear_is_the_reference_with_a_scale_per_token(self):
+        # No calibration, no activation scale constant; the graph computes the per-row
+        # scale and the contract's arithmetic with it, bit for bit.
+        import torch
+
+        torch.manual_seed(7)
+        net = torch.nn.Linear(16, 8).eval()
+        x = torch.randn(2, 3, 16)
+        x[1, 2] *= 50                                         # one outlier token
+        ep = self.quantized(net, x)
+        self.assertFalse([n for n, t in ep.state_dict.items() if t.dtype == torch.float32 and t.dim() < 2
+                          and t.numel() == 1])
+        ops = call_targets(ep.run_decompositions())
+        self.assertNotIn('quant.quantize_per_tensor.default', ops)
+        self.assertEqual(ops.count('aten._int_mm.default'), 1)
+        self.assertEqual(ops.count('quant.dequantize.default'), 1)
+
+        rows = x.reshape(-1, 16).numpy()
+        xs = reference_token_scale(rows)
+        wq, ws = reference_weight(net.weight.detach().numpy())
+        inverse = torch.reciprocal(torch.from_numpy(xs)).numpy()[:, None]
+        xq = np.clip(np.round(rows * inverse), -127, 127).astype(np.int32)
+        acc = xq @ wq.astype(np.int32)
+        expected = (torch.from_numpy(acc).to(torch.float32) * torch.from_numpy(xs)[:, None] *
+                    torch.from_numpy(ws)[None, :] + net.bias).reshape(2, 3, 8)
+        with torch.no_grad():
+            self.assertTrue(torch.equal(ep.module()(x), expected))
+
+    def test_an_outlier_token_leaves_the_other_tokens_alone(self):
+        # Each token's result is the one it gets on its own; under w8a8's one static
+        # scale, the outlier would set every token's step.
+        import torch
+
+        torch.manual_seed(3)
+        net = torch.nn.Linear(32, 16).eval()
+        x = torch.randn(1, 4, 32)
+        x[0, 1] *= 1000
+        with torch.no_grad():
+            together = self.quantized(net, x).module()(x)
+            for t in range(4):
+                alone = self.quantized(net, x[:, t:t + 1]).module()(x[:, t:t + 1])
+                self.assertTrue(torch.equal(together[:, t], alone[:, 0]))
+            ordinary = x[0, [0, 2, 3]]
+            torch.testing.assert_close(together[0, [0, 2, 3]], net(ordinary), rtol=0.05, atol=0.05)
+
+    def test_a_dynamic_convolution_quantizes_each_patch_row(self):
+        import torch
+
+        torch.manual_seed(5)
+        net = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3, padding=1), torch.nn.ReLU()).eval()
+        x = torch.randn(1, 3, 6, 6)
+        ep = self.quantized(net, x)
+        self.assertNotIn('quant.quantize_per_tensor.default', call_targets(ep))
+        with torch.no_grad():
+            torch.testing.assert_close(ep.module()(x), net(x), rtol=0.05, atol=0.05)
+
+    def test_dynamic_ops_must_be_among_the_ops_and_not_calibrated(self):
+        from unittest import mock
+
+        import torch
+        from src.export.frontend.quantization import quantize
+        from src.export.frontend.quantization.schemes import SCHEMES
+
+        net = torch.nn.Linear(4, 2).eval()
+        with torch.no_grad():
+            programs = {'forward': torch.export.export(net, (torch.zeros(1, 4),), strict=False)}
+        for patch in (dict(dynamic_ops=('linear', 'conv2d'), calibrated_ops=('linear', 'attention')),
+                      dict(dynamic_ops=('linear',), ops=('conv2d',), calibrated_ops=())):
+            with (self.subTest(patch=patch), mock.patch.dict(SCHEMES['w8a8_dynamic'], **patch),
+                  self.assertRaisesRegex(ValueError, 'dynamic_ops')):
+                quantize(programs, 'w8a8_dynamic')
+        with (mock.patch.dict(SCHEMES['w8a8_dynamic'], dynamic_ops=('embedding',)),
+              self.assertRaisesRegex(ValueError, 'per token')):
+            quantize(programs, 'w8a8_dynamic')
+
+    def test_an_llm_quantizes_its_linears_per_token_and_attention_as_w8a8(self):
+        # 15 linears dynamic (no [1] scale), attention's Q, K, V and P static as in w8a8,
+        # calibrated on prefill only; decode stays near float.
+        import torch
+        from src.export.frontend.export_graph import export_llm
+        from src.export.frontend.export_graph.export import cache_spec
+        from src.export.frontend.quantization import quantize
+
+        model = tiny_llama()
+        float_programs, spec = export_llm(model, 32, 4)
+        tokens = torch.randint(0, 128, (3, 1, 4), generator=torch.Generator().manual_seed(8))
+        calibration = [(t, torch.tensor([4 * i]), torch.tensor([3]), *spec.zeros()) for i, t in enumerate(tokens)]
+        programs = quantize(float_programs, 'w8a8_dynamic', {'prefill': calibration})
+        for name, ep in programs.items():
+            with self.subTest(program=name):
+                ops = targets(ep)
+                self.assertEqual(ops['aten._int_mm.default'], 15 + 2 * 2 * 4)
+                self.assertEqual(ops['quant.quantize_per_tensor.default'], 2 * 4)
+                self.assertEqual(ops['quant.dequantize.default'], 15 + 2 * 2)
+                scales = [t for t in ep.state_dict.values() if t.dtype == torch.float32 and tuple(t.shape) == (1,)]
+                self.assertEqual(len(scales), 2 * 4)
+        args = (torch.tensor([[5]]), torch.tensor([0]), *cache_spec(model, 32).zeros())
+        with torch.no_grad():
+            expected = float_programs['decode'].module()(*args)[0]
+            got = programs['decode'].module()(*args)[0]
+        torch.testing.assert_close(got, expected, rtol=0.1, atol=0.1)
+
+
 @unittest.skipUnless(HAVE_TORCH, 'torch and transformers are required')
 class FunctionalCacheTest(unittest.TestCase):
     def test_chunked_prefill_and_decode_match_the_full_forward(self):

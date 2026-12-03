@@ -5,6 +5,13 @@
     a. mismatch_type_handler  x -> quant.quantize_per_tensor -> aten._int_mm(x_q, W_q)
                                 -> quant.dequantize(., s_a, s_w) -> + bias
 
+An op of the scheme's dynamic_ops (schemes.py) has no activation scale in the
+plan; pass b computes one per token instead, and pass a gives both nodes the
+contraction's [M, K] rows:
+
+    x -> _token_scale -> s [M]
+    x -> _quantize_rows(., s) -> aten._int_mm(x_q, W_q) -> quant.dequantize(., s, s_w) -> + bias
+
 Pass b knows no op. It registers every plan entry's tensors as buffers. For an
 op with a weight it swaps the INT8 weight buffer in for the float weight and,
 for a layer with an activation scale, inserts the quantize before the op's
@@ -57,7 +64,10 @@ scheme; a scheme that needs another lowering adds its rule here):
 The layout steps are the ``_rows`` ... ``_int8_attention`` functions below, which the
 re-export traces into ATen ops. The Rewriter decides no quantization number:
 the tensors are the plan's, and qmax (for quantize_per_tensor) is the scheme's
-(attention's softmax scale, 1 / sqrt(head_dim) by default, is SDPA's own).
+(attention's softmax scale, 1 / sqrt(head_dim) by default, is SDPA's own). A
+dynamic op's scale is computed at run time by ``_token_scale``, the
+Calibrator's activation_scale formula applied to each row, with the scheme's
+qmax and eps.
 """
 
 from __future__ import annotations
@@ -69,6 +79,7 @@ from torch import fx
 
 from src.export.frontend.quantization.fx import custom_ops
 from src.export.frontend.quantization.fx.utils.share import OPS, Keep, QuantizedOp, attr, layer_key, layer_name, parse, select
+from src.export.frontend.quantization.schemes import EPS
 
 # The custom ops' overloads, which a graph node calls (fx/custom_ops.py registers them).
 QUANTIZE = getattr(torch.ops, custom_ops.NAMESPACE).quantize_per_tensor.default
@@ -79,11 +90,14 @@ aten = torch.ops.aten
 class Rewriter:
     """Rewrites every node of ``ops`` in each program in passes b then a; re-captures."""
 
-    def __init__(self, ops, plan: dict[tuple, QuantizedOp], qmax: int, keep: Keep | None = None) -> None:
+    def __init__(self, ops, plan: dict[tuple, QuantizedOp], qmax: int, keep: Keep | None = None,
+                 dynamic_ops=(), eps: float = EPS) -> None:
         self.ops = tuple(ops)          # the op names whose nodes are rewritten
         self.plan = plan               # layer key -> QuantizedOp
         self.qmax = qmax               # the scheme's activation_qmax
         self.keep = keep               # which nodes are rewritten (share.Keep)
+        self.dynamic_ops = tuple(dynamic_ops)   # ops whose input is quantized per token at run time
+        self.eps = eps                 # the scheme's eps, for a per-token scale
         self.gm: fx.GraphModule | None = None   # the module being rewritten
         self.inserted: list[dict] = []          # per rewritten node, what pass b inserted, for pass a
 
@@ -126,12 +140,22 @@ class Rewriter:
                 entry['buffers'] = buffers = tuple(self._buffer(f'{weight}_{kind}_{i}', t)
                                                    for i, t in enumerate(self.plan[key].tensors()))
             node.replace_input_with(args['weight'], buffers[0])
-            if self.plan[key].activation_scale is None:
+            dynamic = kind in self.dynamic_ops
+            if dynamic and self.plan[key].activation_scale is not None:
+                raise ValueError(f'{layer_name(kind, args)}: a dynamic {kind} takes no calibrated activation scale')
+            if self.plan[key].activation_scale is None and not dynamic:
                 continue
-            _, w_scale, x_scale = buffers
+            w_scale = buffers[1]
             with graph.inserting_before(node):
-                entry['quantize'] = graph.call_function(QUANTIZE,
-                                                        (args['input'], x_scale, self.qmax))
+                if dynamic:
+                    entry['scale'] = x_scale = graph.call_function(
+                        _token_scale, (args['input'], self.qmax, self.eps))
+                    entry['quantize'] = graph.call_function(_quantize_rows,
+                                                            (args['input'], x_scale, self.qmax))
+                else:
+                    x_scale = buffers[2]
+                    entry['quantize'] = graph.call_function(QUANTIZE,
+                                                            (args['input'], x_scale, self.qmax))
             node.replace_input_with(args['input'], entry['quantize'])
             users = list(node.users)
             with graph.inserting_after(node):
@@ -166,8 +190,11 @@ class Rewriter:
                                      'undilated convolutions only')
                 layout = (entry['shape'][2:], args['stride'], args['padding'])
                 rows, back = (_im2col, (x, *layout)), (_col2im, (x, *layout, n))
-            with graph.inserting_before(quantize):
-                quantize.update_arg(0, graph.call_function(rows[0], rows[1]))
+            with graph.inserting_before(entry.get('scale', quantize)):
+                matrix = graph.call_function(rows[0], rows[1])
+            for reader in (entry.get('scale'), quantize):
+                if reader is not None:
+                    reader.update_arg(0, matrix)
             with graph.inserting_before(node):
                 product = graph.call_function(torch._int_mm, (quantize, buffers[0]))
             node.replace_all_uses_with(product)
@@ -265,6 +292,19 @@ def _col2im(y: torch.Tensor, x: torch.Tensor, kernel, stride, padding, cout: int
     n, _, h, w = x.shape
     oh, ow = (h + 2 * ph - kh) // sh + 1, (w + 2 * pw - kw) // sw + 1
     return y.reshape(n, oh, ow, cout).permute(0, 3, 1, 2)
+
+
+def _token_scale(x: torch.Tensor, qmax: int, eps: float) -> torch.Tensor:
+    """A dynamic op's activation scale: [M, K] rows -> [M] float32, one per row (token),
+    max(max_k |x[m, k]|, eps) / qmax (schemes.py's dynamic_ops)."""
+    return torch.clamp(x.abs().amax(dim=1), min=eps) / qmax
+
+
+def _quantize_rows(x: torch.Tensor, scale: torch.Tensor, qmax: int) -> torch.Tensor:
+    """[M, K] float32 rows with an [M] scale -> [M, K] INT8: quantize_per_tensor's arithmetic
+    with a scale per row, clamp(round(x * reciprocal(scale)[:, None]), -qmax, qmax)."""
+    inverse = torch.reciprocal(scale)[:, None]
+    return torch.clamp(torch.round(x * inverse), -qmax, qmax).to(torch.int8)
 
 
 def _lookup(ids: torch.Tensor, qweight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

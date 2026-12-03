@@ -14,6 +14,8 @@ three steps:
    V) from the largest |value| seen while each program named in
    ``calibration`` ran on its argument tuples, in float, and per activation an
    op computes inside itself from its known bound (attention's softmax P);
+   the scheme's dynamic_ops get no activation scale: their input's is
+   computed per token at run time (step 3);
 2. quantize (fx/quantizer/): Quantizer runs the scheme's QuantizedLayer
    (fx/quantizer/<scheme>.py) over every node of its ops (``schemes.py``): it
    lays each weight out and rounds it with its scale, once per weight (an op
@@ -22,7 +24,8 @@ three steps:
 3. replace (fx/rewriter.py): in every program, each of those nodes gets its
    plan entry's tensors as buffers and quantize/dequantize around it, then
    becomes its integer form (aten._int_mm; attention's two products per
-   head); the module is re-captured with torch.export.
+   head); a dynamic op's quantize computes its per-token scale in the graph;
+   the module is re-captured with torch.export.
 
 The three stages never import each other: they exchange plain data (the
 scales, the plan) through this module, and share only fx/utils/share.py.
@@ -49,7 +52,7 @@ from src.export.frontend.quantization.fx.utils.share import OPS, Keep
 from src.export.frontend.quantization.schemes import SCHEMES
 
 # Scheme name -> how it quantizes each op. Its parameters are schemes.SCHEMES.
-LAYERS: dict[str, type[QuantizedLayer]] = {'w8a8': W8A8QuantizedLayer}
+LAYERS: dict[str, type[QuantizedLayer]] = {'w8a8': W8A8QuantizedLayer, 'w8a8_dynamic': W8A8QuantizedLayer}
 
 
 def quantize(programs: dict[str, torch.export.ExportedProgram], scheme: str,
@@ -73,6 +76,14 @@ def quantize(programs: dict[str, torch.export.ExportedProgram], scheme: str,
     if uncalibrated:
         raise ValueError(f'{scheme}: {uncalibrated} have no weight, so all their scales are calibrated; '
                          'list them in calibrated_ops too')
+    dynamic = tuple(spec.get('dynamic_ops', ()))
+    if not set(dynamic) <= set(spec['ops']) or set(dynamic) & set(spec['calibrated_ops']):
+        raise ValueError(f"{scheme}: dynamic_ops {dynamic} must be among its ops {spec['ops']} "
+                         f"and not in calibrated_ops {spec['calibrated_ops']}")
+    unsupported = [op for op in dynamic if not OPS[op].weight or OPS[op].inputs != ('input',)]
+    if unsupported:
+        raise ValueError(f'{scheme}: dynamic_ops {unsupported} need a weight and one input to quantize per token')
     scales = Calibrator(spec, keep).run(programs, calibration or {})                     # 1. statistics -> scales
     plan = Quantizer(layer_class(), spec['ops'], scales, keep).run(programs)             # 2. quantize weights with them
-    return Rewriter(spec['ops'], plan, spec['activation_qmax'], keep).run(programs)      # 3. replace nodes
+    return Rewriter(spec['ops'], plan, spec['activation_qmax'], keep,                    # 3. replace nodes
+                    dynamic_ops=dynamic, eps=spec['eps']).run(programs)

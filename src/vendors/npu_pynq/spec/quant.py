@@ -5,7 +5,7 @@ by the export's quantization front end; this names the ones the NPU can run,
 and the export refuses any other when the package targets the NPU.
 """
 
-ACCEPTED_SCHEMES = ('w8a8', 'w4a8')
+ACCEPTED_SCHEMES = ('w8a8', 'w8a8_dynamic', 'w4a8')
 
 # The op kinds (src/common/ops.py KINDS) whose GEMMs the array runs once
 # quantized. The export quantizes them, and a config's allow_ops picks among
