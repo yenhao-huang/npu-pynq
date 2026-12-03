@@ -8,6 +8,20 @@
         [M, N] int32, [M] or [1] x_scale, [N] w_scale -> [M, N] float32:
         y = float(acc) * x_scale[:, None] * w_scale[None, :]
 
+    quant::token_scale(x, qmax, eps) -> scale
+        [M, K] float32 -> [M] float32, one activation scale per row (token),
+        computed at run time (schemes.py's dynamic_ops):
+        scale = clamp(amax(|x|, dim=1), min=eps) / qmax
+
+    quant::quantize_per_token(x, scale, qmax) -> q
+        [M, K] float32, [M] float32 scale -> [M, K] int8, quantize_per_tensor's
+        arithmetic with a scale per row:
+        q = clamp(round(x * reciprocal(scale)[:, None]), -qmax, qmax)
+
+A dynamic layer takes token_scale's result twice, in quantize_per_token and in
+dequantize, so the scale is two ops' worth of its own rather than a second
+result of the quantize.
+
 torch.export traces each one as a single node (``register_fake`` gives its
 output shapes) and run_decompositions keeps it, because a custom op has no
 decomposition. torch-mlir imports it as ``torch.operator "torch.quant.<name>"``;
@@ -32,6 +46,27 @@ def quantize_per_tensor(x: torch.Tensor, scale: torch.Tensor, qmax: int) -> torc
 
 
 @quantize_per_tensor.register_fake
+def _(x: torch.Tensor, scale: torch.Tensor, qmax: int) -> torch.Tensor:
+    return torch.empty_like(x, dtype=torch.int8)
+
+
+@torch.library.custom_op(f'{NAMESPACE}::token_scale', mutates_args=())
+def token_scale(x: torch.Tensor, qmax: int, eps: float) -> torch.Tensor:
+    return torch.clamp(torch.amax(torch.abs(x), dim=1), min=eps) / qmax
+
+
+@token_scale.register_fake
+def _(x: torch.Tensor, qmax: int, eps: float) -> torch.Tensor:
+    return x.new_empty((x.shape[0],))
+
+
+@torch.library.custom_op(f'{NAMESPACE}::quantize_per_token', mutates_args=())
+def quantize_per_token(x: torch.Tensor, scale: torch.Tensor, qmax: int) -> torch.Tensor:
+    inverse = torch.unsqueeze(torch.reciprocal(scale), 1)
+    return torch.clamp(torch.round(x * inverse), -qmax, qmax).to(torch.int8)
+
+
+@quantize_per_token.register_fake
 def _(x: torch.Tensor, scale: torch.Tensor, qmax: int) -> torch.Tensor:
     return torch.empty_like(x, dtype=torch.int8)
 

@@ -25,6 +25,11 @@ def reference_activation_scale(amax):
     return (np.maximum(np.float32(amax), np.float32(EPS)) / np.float32(127)).astype(np.float32).reshape(1)
 
 
+def reference_token_scale(x):
+    """w8a8_dynamic's A8 scale: per row (token), max(max_k |x[m, k]|, EPS) / 127, as [M] float32."""
+    return (np.maximum(np.abs(x).max(1), np.float32(EPS)) / np.float32(127)).astype(np.float32)
+
+
 def reference_activations(x, scale):
     """The contract's A8: q = clamp(round(x * (1 / scale)), -127, 127), round half even, zero point 0."""
     inverse = (np.float32(1) / scale).astype(np.float32)
@@ -97,6 +102,19 @@ class W8A8NumericsTest(unittest.TestCase):
             with self.subTest(x_scale=tuple(x_scale.shape)):
                 y = ops.dequantize(acc, x_scale, w_scale)
                 self.assertTrue(torch.equal(y, acc.to(torch.float32) * x_scale[:, None] * w_scale[None, :]))
+
+        # The dynamic pair: token_scale's [M] scale, then quantize_per_token with it.
+        x[3] *= 300
+        s = ops.token_scale(x, 127, 1e-8)
+        self.assertEqual(tuple(s.shape), (7,))
+        self.assertTrue(torch.equal(s, torch.clamp(torch.amax(torch.abs(x), dim=1), min=1e-8) / 127))
+        np.testing.assert_array_equal(s.numpy(), reference_token_scale(x.numpy()))
+        q = ops.quantize_per_token(x, s, 127)
+        expected = torch.clamp(torch.round(x * torch.unsqueeze(torch.reciprocal(s), 1)), -127, 127)
+        self.assertTrue(torch.equal(q, expected.to(torch.int8)))
+        self.assertEqual(int(q.abs().amax(dim=1).min()), 127)      # every row reaches its own qmax
+        np.testing.assert_array_equal(ops.token_scale(torch.zeros(2, 4), 127, EPS).numpy(),   # EPS, not 0 / 127
+                                      reference_token_scale(np.zeros((2, 4), np.float32)))
 
     def test_linear_is_the_int8_contraction_rescaled(self):
         # The whole stage on one bias-free Linear, calibrated on its own input:
@@ -415,11 +433,6 @@ class QuantizationPassTest(unittest.TestCase):
             quantize(self.float_programs, 'w4a4')
 
 
-def reference_token_scale(x):
-    """w8a8_dynamic's A8 scale: per row (token), max(max_k |x[m, k]|, EPS) / 127, as [M] float32."""
-    return (np.maximum(np.abs(x).max(1), np.float32(EPS)) / np.float32(127)).astype(np.float32)
-
-
 @unittest.skipUnless(HAVE_TORCH, 'torch and transformers are required')
 class DynamicQuantizationTest(unittest.TestCase):
     """w8a8_dynamic (#244): linear and conv2d inputs quantized per token at run time."""
@@ -443,10 +456,10 @@ class DynamicQuantizationTest(unittest.TestCase):
         ep = self.quantized(net, x)
         self.assertFalse([n for n, t in ep.state_dict.items() if t.dtype == torch.float32 and t.dim() < 2
                           and t.numel() == 1])
-        ops = call_targets(ep.run_decompositions())
-        self.assertNotIn('quant.quantize_per_tensor.default', ops)
-        self.assertEqual(ops.count('aten._int_mm.default'), 1)
-        self.assertEqual(ops.count('quant.dequantize.default'), 1)
+        self.assertEqual(call_targets(ep.run_decompositions()),
+                         ['aten.view.default', 'quant.token_scale.default', 'quant.quantize_per_token.default',
+                          'aten._int_mm.default', 'quant.dequantize.default', 'aten.add.Tensor',
+                          'aten.view.default'])
 
         rows = x.reshape(-1, 16).numpy()
         xs = reference_token_scale(rows)
@@ -483,7 +496,9 @@ class DynamicQuantizationTest(unittest.TestCase):
         net = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3, padding=1), torch.nn.ReLU()).eval()
         x = torch.randn(1, 3, 6, 6)
         ep = self.quantized(net, x)
-        self.assertNotIn('quant.quantize_per_tensor.default', call_targets(ep))
+        ops = call_targets(ep)
+        self.assertNotIn('quant.quantize_per_tensor.default', ops)
+        self.assertEqual(ops.count('quant.quantize_per_token.default'), 1)
         with torch.no_grad():
             torch.testing.assert_close(ep.module()(x), net(x), rtol=0.05, atol=0.05)
 
@@ -524,7 +539,10 @@ class DynamicQuantizationTest(unittest.TestCase):
                 ops = targets(ep)
                 self.assertEqual(ops['aten._int_mm.default'], 15 + 2 * 2 * 4)
                 self.assertEqual(ops['quant.quantize_per_tensor.default'], 2 * 4)
+                self.assertEqual(ops['quant.token_scale.default'], 15)
+                self.assertEqual(ops['quant.quantize_per_token.default'], 15)
                 self.assertEqual(ops['quant.dequantize.default'], 15 + 2 * 2)
+                self.assertNotIn('aten.round.default', ops)
                 scales = [t for t in ep.state_dict.values() if t.dtype == torch.float32 and tuple(t.shape) == (1,)]
                 self.assertEqual(len(scales), 2 * 4)
         args = (torch.tensor([[5]]), torch.tensor([0]), *cache_spec(model, 32).zeros())
