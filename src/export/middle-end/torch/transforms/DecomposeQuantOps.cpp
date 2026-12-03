@@ -12,7 +12,7 @@
 //     (eager 1.0 / scale is reciprocal(scale) * 1.0; the multiply by 1.0 is
 //     exact in IEEE 754, so it is left out)
 //
-//   quant.token_scale(x, qmax, eps) -> s                      x: [M, K] f32, s: [M] f32
+//   quant.dynamic_compute_token_scale(x, qmax, eps) -> s     x: [M, K] f32, s: [M] f32
 //     s     = clamp(amax(abs(x), [1]), min=eps) / qmax
 //
 //   quant.quantize_per_token(x, s, qmax) -> q                  x: [M, K] f32, s: [M] f32
@@ -42,7 +42,7 @@ namespace {
 
 constexpr llvm::StringLiteral kQuantizePerTensor = "torch.quant.quantize_per_tensor";
 constexpr llvm::StringLiteral kDequantize = "torch.quant.dequantize";
-constexpr llvm::StringLiteral kTokenScale = "torch.quant.token_scale";
+constexpr llvm::StringLiteral kDynamicComputeTokenScale = "torch.quant.dynamic_compute_token_scale";
 constexpr llvm::StringLiteral kQuantizePerToken = "torch.quant.quantize_per_token";
 
 // A ranked value tensor of rank `rank` with a known dtype, or null.
@@ -107,11 +107,11 @@ struct DecomposeQuantizePerTensor : OpRewritePattern<OperatorOp> {
   }
 };
 
-struct DecomposeTokenScale : OpRewritePattern<OperatorOp> {
+struct DecomposeDynamicComputeTokenScale : OpRewritePattern<OperatorOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(OperatorOp op, PatternRewriter &rewriter) const override {
-    if (op.getName() != kTokenScale || op.getNumOperands() != 3 || op.getNumResults() != 1)
+    if (op.getName() != kDynamicComputeTokenScale || op.getNumOperands() != 3 || op.getNumResults() != 1)
       return failure();
     Value x = op.getOperand(0);
     int64_t qmax;
@@ -199,7 +199,7 @@ struct DecomposeQuantOpsPass : PassWrapper<DecomposeQuantOpsPass, OperationPass<
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<DecomposeQuantizePerTensor, DecomposeTokenScale, DecomposeQuantizePerToken,
+    patterns.add<DecomposeQuantizePerTensor, DecomposeDynamicComputeTokenScale, DecomposeQuantizePerToken,
                  DecomposeDequantize>(&getContext());
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();

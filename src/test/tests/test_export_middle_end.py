@@ -244,12 +244,12 @@ class DecomposeQuantOpsTest(unittest.TestCase):
 
         torch.manual_seed(6)
         imported, text = run(w8a8_dynamic(torch.nn.Linear(16, 8).eval()), 'torch', shape=MLP_INPUT)
-        for name in ('token_scale', 'quantize_per_token', 'dequantize'):
+        for name in ('dynamic_compute_token_scale', 'quantize_per_token', 'dequantize'):
             self.assertEqual(len(re.findall(rf'torch\.operator "torch\.quant\.{name}"', imported)), 1)
         self.assertNotIn('torch.operator', code(text))
         ops = re.findall(r'= torch\.aten\.(\S+) ', functions(text)['forward'][1])
         self.assertEqual(ops, ['view',
-                               'abs', 'amax', 'clamp', 'div.Scalar',                 # token_scale
+                               'abs', 'amax', 'clamp', 'div.Scalar',     # dynamic_compute_token_scale
                                'reciprocal', 'unsqueeze', 'mul.Tensor', 'round',     # quantize_per_token
                                'clamp', '_to_copy',
                                'mm',

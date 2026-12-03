@@ -9,7 +9,7 @@ An op of the scheme's dynamic_ops (schemes.py) has no activation scale in the
 plan; pass b computes one per token instead, and pass a gives both nodes the
 contraction's [M, K] rows:
 
-    x -> quant.token_scale -> s [M]
+    x -> quant.dynamic_compute_token_scale -> s [M]
     x -> quant.quantize_per_token(., s) -> aten._int_mm(x_q, W_q) -> quant.dequantize(., s, s_w) -> + bias
 
 Pass b knows no op. It registers every plan entry's tensors as buffers. For an
@@ -65,7 +65,7 @@ The layout steps are the ``_rows`` ... ``_int8_attention`` functions below, whic
 re-export traces into ATen ops. The Rewriter decides no quantization number:
 the tensors are the plan's, and qmax (for quantize_per_tensor) is the scheme's
 (attention's softmax scale, 1 / sqrt(head_dim) by default, is SDPA's own). A
-dynamic op's scale is computed at run time by quant.token_scale, the
+dynamic op's scale is computed at run time by quant.dynamic_compute_token_scale, the
 Calibrator's activation_scale formula applied to each row, with the scheme's
 qmax and eps.
 """
@@ -84,7 +84,7 @@ from src.export.frontend.quantization.schemes import EPS
 # The custom ops' overloads, which a graph node calls (fx/custom_ops.py registers them).
 QUANTIZE = getattr(torch.ops, custom_ops.NAMESPACE).quantize_per_tensor.default
 DEQUANTIZE = getattr(torch.ops, custom_ops.NAMESPACE).dequantize.default
-TOKEN_SCALE = getattr(torch.ops, custom_ops.NAMESPACE).token_scale.default
+DYNAMIC_COMPUTE_TOKEN_SCALE = getattr(torch.ops, custom_ops.NAMESPACE).dynamic_compute_token_scale.default
 QUANTIZE_PER_TOKEN = getattr(torch.ops, custom_ops.NAMESPACE).quantize_per_token.default
 aten = torch.ops.aten
 
@@ -151,7 +151,7 @@ class Rewriter:
             with graph.inserting_before(node):
                 if dynamic:
                     entry['scale'] = x_scale = graph.call_function(
-                        TOKEN_SCALE, (args['input'], self.qmax, float(self.eps)))
+                        DYNAMIC_COMPUTE_TOKEN_SCALE, (args['input'], self.qmax, float(self.eps)))
                     entry['quantize'] = graph.call_function(QUANTIZE_PER_TOKEN,
                                                             (args['input'], x_scale, self.qmax))
                 else:

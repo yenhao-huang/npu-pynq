@@ -103,9 +103,9 @@ class W8A8NumericsTest(unittest.TestCase):
                 y = ops.dequantize(acc, x_scale, w_scale)
                 self.assertTrue(torch.equal(y, acc.to(torch.float32) * x_scale[:, None] * w_scale[None, :]))
 
-        # The dynamic pair: token_scale's [M] scale, then quantize_per_token with it.
+        # The dynamic pair: dynamic_compute_token_scale's [M] scale, then quantize_per_token with it.
         x[3] *= 300
-        s = ops.token_scale(x, 127, 1e-8)
+        s = ops.dynamic_compute_token_scale(x, 127, 1e-8)
         self.assertEqual(tuple(s.shape), (7,))
         self.assertTrue(torch.equal(s, torch.clamp(torch.amax(torch.abs(x), dim=1), min=1e-8) / 127))
         np.testing.assert_array_equal(s.numpy(), reference_token_scale(x.numpy()))
@@ -113,7 +113,8 @@ class W8A8NumericsTest(unittest.TestCase):
         expected = torch.clamp(torch.round(x * torch.unsqueeze(torch.reciprocal(s), 1)), -127, 127)
         self.assertTrue(torch.equal(q, expected.to(torch.int8)))
         self.assertEqual(int(q.abs().amax(dim=1).min()), 127)      # every row reaches its own qmax
-        np.testing.assert_array_equal(ops.token_scale(torch.zeros(2, 4), 127, EPS).numpy(),   # EPS, not 0 / 127
+        zero_rows = ops.dynamic_compute_token_scale(torch.zeros(2, 4), 127, EPS)     # EPS, not 0 / 127
+        np.testing.assert_array_equal(zero_rows.numpy(),
                                       reference_token_scale(np.zeros((2, 4), np.float32)))
 
     def test_linear_is_the_int8_contraction_rescaled(self):
@@ -457,8 +458,8 @@ class DynamicQuantizationTest(unittest.TestCase):
         self.assertFalse([n for n, t in ep.state_dict.items() if t.dtype == torch.float32 and t.dim() < 2
                           and t.numel() == 1])
         self.assertEqual(call_targets(ep.run_decompositions()),
-                         ['aten.view.default', 'quant.token_scale.default', 'quant.quantize_per_token.default',
-                          'aten._int_mm.default', 'quant.dequantize.default', 'aten.add.Tensor',
+                         ['aten.view.default', 'quant.dynamic_compute_token_scale.default',
+                          'quant.quantize_per_token.default', 'aten._int_mm.default', 'quant.dequantize.default', 'aten.add.Tensor',
                           'aten.view.default'])
 
         rows = x.reshape(-1, 16).numpy()
@@ -539,7 +540,7 @@ class DynamicQuantizationTest(unittest.TestCase):
                 ops = targets(ep)
                 self.assertEqual(ops['aten._int_mm.default'], 15 + 2 * 2 * 4)
                 self.assertEqual(ops['quant.quantize_per_tensor.default'], 2 * 4)
-                self.assertEqual(ops['quant.token_scale.default'], 15)
+                self.assertEqual(ops['quant.dynamic_compute_token_scale.default'], 15)
                 self.assertEqual(ops['quant.quantize_per_token.default'], 15)
                 self.assertEqual(ops['quant.dequantize.default'], 15 + 2 * 2)
                 self.assertNotIn('aten.round.default', ops)
