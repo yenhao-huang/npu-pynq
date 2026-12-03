@@ -47,9 +47,9 @@ The configs live in `configs/`:
 
 | Config | NPU driven by |
 | --- | --- |
-| `export_riscv_npu_without_att.yml` | RV32IMC programs on the CVA6 scalar core for the linear layers only (the default); `allow_ops` keeps the attentions in float on the CPU. Needs a bitstream built with `--scalar-impl CVA6`. Exported on the host; not yet run on the board. |
+| `export_riscv_npu_without_att.yml` | RV32IMC programs on the CVA6 scalar core for the linear layers only (the default); `allow_ops` keeps the attentions in float on the CPU. Needs a bitstream built with `--scalar-impl CVA6`. Exported on the host and run on the board: decode 1.37 s/token. |
 | `export_risc_v_npu.yml` | as the default, but the attentions also run on the matrix core; needs the same bitstream. Not yet exported or run on the board. |
-| `export_w8a8_dynamic.yml` | as the default, but quantized with `w8a8_dynamic`: each linear layer's input scale is computed per token at run time, so no calibration text is needed. Measured on the host with attention quantized too (#244), `w8a8_dynamic`'s WikiText-2 perplexity is 31.6, against 60.3 for `w8a8` and 29.9 in float. Needs the same bitstream. Exported on the host; not yet run on the board. |
+| `export_w8a8_dynamic.yml` | as the default, but quantized with `w8a8_dynamic`: each linear layer's input scale is computed per token at run time, so no calibration text is needed. Measured on the host with attention quantized too (#244), `w8a8_dynamic`'s WikiText-2 perplexity is 31.6, against 60.3 for `w8a8` and 29.9 in float. Needs the same bitstream. Exported on the host and run on the board: decode 1.38 s/token, 0.5 % slower than `w8a8`. |
 | `export.yml` | the fixed `npu_pynq` instruction stream, which runs on the board with the default bitstream |
 
 To use the `npu_pynq` one, swap the config in the command above and build the
