@@ -1,0 +1,24 @@
+# SmolLM2-135M-Instruct, W8A8 with dynamic per-token activations on the CVA6-driven NPU.
+#   python -m src.export.cli build examples/smollm-safetensors/configs/export_w8a8_dynamic.yml --out dist/smollm/package
+# export_riscv_npu_without_att.yml with quantization w8a8_dynamic: each linear
+# layer's input scale is computed per token at run time on the A9, not
+# calibrated, so one outlier token no longer coarsens every other token's.
+# Host WikiText-2 perplexity with attention quantized too: FP32 29.9, w8a8 60.3,
+# w8a8_dynamic 31.6 (#244).
+# Attention stays in float on the A9, so nothing needs calibration.
+# Needs a bitstream built with SCALAR_IMPL="CVA6", as export_risc_v_npu.yml does.
+model: smollm2-135m-instruct
+load:
+  framework: huggingface
+  source: examples/smollm-safetensors/model/checkpoint   # or a Hub id
+quantization: w8a8_dynamic   # per-channel INT8 weights, per-token INT8 activations
+graph:
+  kind: llm
+  # Both are compiled into the graph's static shapes; changing either needs a re-export.
+  max_seq: 256              # slots in the KV cache: prompt plus output cannot exceed it
+  chunk: 16                 # tokens per prefill call
+devices: [cpu, risc_v_npu]  # the linear layers go to CVA6 + the 16 x 16 matrix core
+allow_ops:
+  risc_v_npu:
+    ops: [linear]           # kinds from src/common/ops.py; attention stays float on the CPU
+cpus: [arm-cortex-a9, native]   # one model.so each: the board and this host
