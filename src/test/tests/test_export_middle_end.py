@@ -46,14 +46,19 @@ def conv_bn(bias=True):
 
 
 class W8A8:
-    """A float net that ``lower`` quantizes with the W8A8 graph pass once it is captured."""
+    """A float net that ``lower`` quantizes with a W8A8 scheme's graph pass once it is captured."""
 
-    def __init__(self, net):
+    def __init__(self, net, scheme='w8a8'):
         self.net = net
+        self.scheme = scheme
 
 
 def w8a8(net):
     return W8A8(net)
+
+
+def w8a8_dynamic(net):
+    return W8A8(net, 'w8a8_dynamic')
 
 
 def mlp():
@@ -96,7 +101,7 @@ def lower(net, d, emit='linalg', devices=('cpu',), shape=(1, 3, 8, 8)):
 
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
-    scheme = 'w8a8' if isinstance(net, W8A8) else None
+    scheme = net.scheme if isinstance(net, W8A8) else None
     net = net.net if scheme else net
     with torch.no_grad():
         programs = {'forward': torch.export.export(net, (torch.zeros(*shape),), strict=False)}
@@ -233,6 +238,35 @@ class DecomposeQuantOpsTest(unittest.TestCase):
         self.assertIn('torch.constant.int -127', text)
         self.assertRegex(text, r'torch\.aten\.reciprocal %\d+ : !torch\.vtensor<\[1\],f32>')
         self.assertRegex(code(imported), r'torch\.vtensor\.literal\(dense\S*<\S+> : tensor<1xf32>\)')
+
+    def test_dynamic_quant_ops_become_their_aten_arithmetic(self):
+        import torch
+
+        torch.manual_seed(6)
+        imported, text = run(w8a8_dynamic(torch.nn.Linear(16, 8).eval()), 'torch', shape=MLP_INPUT)
+        for name in ('dynamic_compute_token_scale', 'quantize_per_token', 'dequantize'):
+            self.assertEqual(len(re.findall(rf'torch\.operator "torch\.quant\.{name}"', imported)), 1)
+        self.assertNotIn('torch.operator', code(text))
+        ops = re.findall(r'= torch\.aten\.(\S+) ', functions(text)['forward'][1])
+        self.assertEqual(ops, ['view',
+                               'abs', 'amax', 'clamp', 'div.Scalar',     # dynamic_compute_token_scale
+                               'reciprocal', 'unsqueeze', 'mul.Tensor', 'round',     # quantize_per_token
+                               'clamp', '_to_copy',
+                               'mm',
+                               '_to_copy', 'unsqueeze', 'mul.Tensor', 'unsqueeze',   # dequantize
+                               'mul.Tensor', 'add.Tensor', 'view'])
+        self.assertIn('torch.constant.float 1.000000e-08', text)
+
+    def test_the_npu_still_claims_a_dynamic_contraction(self):
+        import torch
+
+        torch.manual_seed(5)
+        net = w8a8_dynamic(torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU(),
+                                               torch.nn.Linear(32, 8)).eval())
+        for device in ('npu', 'risc_v_npu'):
+            with self.subTest(device=device):
+                _, text, modules = run_with_delegates(net, 'linalg', ('cpu', device), MLP_INPUT)
+                self.assertEqual(list(functions(modules[device])), [f'{device}_0', f'{device}_1'])
 
     def test_the_npu_still_claims_the_contraction(self):
         imported, text, modules = run_with_delegates(mlp(), 'linalg', ('cpu', 'npu'), MLP_INPUT)

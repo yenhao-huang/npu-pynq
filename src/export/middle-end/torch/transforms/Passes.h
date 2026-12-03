@@ -15,7 +15,8 @@
 
 namespace middle_end {
 
-// quant.quantize_per_tensor and quant.dequantize -> the ATen ops of their arithmetic.
+// quant.quantize_per_tensor, quant.dynamic_compute_token_scale, quant.quantize_per_token and
+// quant.dequantize -> the ATen ops of their arithmetic.
 std::unique_ptr<mlir::Pass> createDecomposeQuantOpsPass();
 // convolution + BatchNorm -> one layer, with the BatchNorm folded into constants.
 std::unique_ptr<mlir::Pass> createFuseConvBatchNormPass();
